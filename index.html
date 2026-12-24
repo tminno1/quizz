@@ -218,16 +218,16 @@ main { max-width: 1180px; margin: 0 auto; padding: 24px 20px 60px; }
   <section id="page-home" class="page active">
     <div class="hero">
       <h1>Học tập hiệu quả 🚀</h1>
-      <p>Nhận diện đủ 3 dạng DOCX chạy trạm: <b>Trắc nghiệm</b> · <b>Đúng/Sai (bảng &amp; a–d)</b> · <b>Trả lời ngắn (chấm 70–80%)</b></p>
+      <p>Nhận diện đủ 3 dạng DOCX &amp; PDF chạy trạm: <b>Trắc nghiệm</b> · <b>Đúng/Sai (bảng &amp; a–d)</b> · <b>Trả lời ngắn (chấm 70–80%)</b></p>
     </div>
     <div id="resumeContainer"></div>
     <div class="stats" id="statsGrid"></div>
     <div class="section-title">
       <h2>📚 Thư viện đề thi</h2>
       <div style="display:flex; gap:8px; flex-wrap:wrap;">
-        <input type="file" id="docxFile" accept=".docx" multiple style="display:none" />
+        <input type="file" id="docxFile" accept=".docx,.pdf" multiple style="display:none" />
         <input type="file" id="jsonImportFile" accept=".json" style="display:none" />
-        <button class="btn btn-primary" onclick="document.getElementById('docxFile').click()">📄 Thêm DOCX</button>
+        <button class="btn btn-primary" onclick="document.getElementById('docxFile').click()">📄 Thêm DOCX / PDF</button>
         <button class="btn btn-secondary" onclick="openManualCreator()">➕ Tạo câu hỏi</button>
         <button class="btn btn-secondary" onclick="document.getElementById('jsonImportFile').click()">📥 Nhập JSON</button>
         <button class="btn btn-ghost" onclick="exportAllExams()">📤 Xuất tất cả</button>
@@ -304,6 +304,9 @@ main { max-width: 1180px; margin: 0 auto; padding: 24px 20px 60px; }
 </main>
 
 <script src="https://cdn.jsdelivr.net/npm/mammoth@1.6.0/mammoth.browser.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js"></script>
+<script>if(window.pdfjsLib){pdfjsLib.GlobalWorkerOptions.workerSrc="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js";}</script>
+
 <script>
 const LS_STUDENT = "quiz_student_v6";
 const LS_THRESHOLD = "quiz_sa_threshold_v6";
@@ -723,18 +726,149 @@ async function parseDocx(file) {
   return { questions: qs, mcqCount, tfCount, saCount, expCount, imgCount };
 }
 
+
+/* ============================================================
+   PARSER CHO FILE PDF (SỬ DỤNG PDF.JS)
+============================================================ */
+async function parsePdf(file) {
+  if (!window.pdfjsLib) throw new Error("Thư viện PDF.js chưa tải được (kiểm tra kết nối mạng).");
+  const buf = await file.arrayBuffer();
+  const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
+  let fullText = "";
+  for (let i = 1; i <= pdf.numPages; i++) {
+    const page = await pdf.getPage(i);
+    const content = await page.getTextContent();
+    // Ghép text theo dòng dựa trên tọa độ Y
+    let lines = [], currentY = null, lineStr = "";
+    for (const item of content.items) {
+      const y = Math.round(item.transform[5]);
+      if (currentY !== null && Math.abs(y - currentY) > 5) {
+        if (lineStr.trim()) lines.push(lineStr.trim());
+        lineStr = item.str;
+      } else {
+        lineStr += (lineStr && !lineStr.endsWith(" ") && !item.str.startsWith(" ") ? " " : "") + item.str;
+      }
+      currentY = y;
+    }
+    if (lineStr.trim()) lines.push(lineStr.trim());
+    fullText += lines.join("\n") + "\n";
+  }
+  return parsePlainTextExam(fullText);
+}
+
+function parsePlainTextExam(rawText) {
+  const lines = rawText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  const { explanations, tfInline, mcqInline } = parseExplanationsFromText(rawText);
+  const questions = [];
+  let currentStationKey = "";
+  let currentQ = null;
+  let stopParsing = false;
+  const saAns = {};
+
+  // Quét trước đáp án dạng "1. A" hoặc "C1: B" hoặc bảng đáp án cuối file
+  for (const line of lines) {
+    const mGrid = line.match(/^(?:C|Câu)?\s*(\d+)\s*[:.\-)]\s*([A-F]|Đ|S|Đúng|Sai)$/i);
+    if (mGrid) {
+      const qid = parseInt(mGrid[1], 10);
+      const val = mGrid[2].trim();
+      if (/^[A-F]$/i.test(val)) mcqInline[qid] = val.toUpperCase().charCodeAt(0) - 65;
+      else tfInline[qid] = /^(?:Đ|Đúng)$/i.test(val);
+    }
+  }
+
+  for (const text of lines) {
+    if (/^(?:BẢNG\s+ĐÁP\s+ÁN|GIẢI\s+THÍCH\s+CHI\s+TIẾT|ĐÁP\s+ÁN\s+VÀ\s+GIẢI\s+THÍCH)/i.test(text) && text.length < 120) {
+      stopParsing = true;
+      continue;
+    }
+    if (stopParsing) {
+      // Thử bắt đáp án trả lời ngắn ở cuối file: "Câu 1: <đáp án>" hoặc "1. <đáp án>"
+      const mSA = text.match(/^(?:Câu\s+)?(\d+)\s*[:.\-)]\s*(.+)$/i);
+      if (mSA && !explanations[parseInt(mSA[1], 10)]) {
+        saAns[parseInt(mSA[1], 10)] = mSA[2].trim();
+      }
+      continue;
+    }
+    if (/^Trạm\s+(\d+)\s*[:.]?/i.test(text)) {
+      currentStationKey = text;
+      continue;
+    }
+    const qm = text.match(/^Câu\s+(\d+)\s*[.:)]\s*([\s\S]+)/i);
+    if (qm) {
+      currentQ = {
+        id: parseInt(qm[1], 10),
+        qType: "mcq",
+        question: qm[2].trim(),
+        options: [], tfItems: [], shortAnswer: "",
+        part: currentStationKey,
+        images: [],
+        answer: -1, explanation: ""
+      };
+      questions.push(currentQ);
+      continue;
+    }
+    if (currentQ && /^(?:Trả\s+lời|Đáp\s+án)\s*[:：]/i.test(text)) {
+      currentQ.qType = "sa";
+      const after = text.replace(/^(?:Trả\s+lời|Đáp\s+án)\s*[:：]\s*/i, "").trim();
+      if (after && !/^[.\s_…]+$/.test(after)) currentQ.shortAnswer = after;
+      continue;
+    }
+    const tfm = text.match(/^([a-d])\)\s*([\s\S]+)/);
+    if (tfm && currentQ) {
+      currentQ.qType = "tf";
+      let itemText = tfm[2].trim(), ans = null;
+      if (/\(\s*(?:Đ|Đúng|T|True)\s*\)$/i.test(itemText)) { ans = true; itemText = itemText.replace(/\(\s*(?:Đ|Đúng|T|True)\s*\)$/i, "").trim(); }
+      else if (/\(\s*(?:S|Sai|F|False)\s*\)$/i.test(itemText)) { ans = false; itemText = itemText.replace(/\(\s*(?:S|Sai|F|False)\s*\)$/i, "").trim(); }
+      currentQ.tfItems.push({ label: tfm[1], text: itemText, answer: ans });
+      continue;
+    }
+    if (currentQ && /^[A-F]\s*[.:)]/.test(text)) {
+      text.split(/\s+(?=[A-F]\s*[.:)])|\s*\|\s*/).forEach(part => {
+        const om = part.trim().match(/^([A-F])\s*[.:)]\s*([\s\S]+)/i);
+        if (om) { currentQ.qType = "mcq"; currentQ.options.push(om[2].trim()); }
+      });
+      continue;
+    }
+    if (currentQ && !currentQ.options.length && !currentQ.tfItems.length && currentQ.qType === "mcq") {
+      currentQ.question += " " + text;
+    }
+  }
+
+  let mcqCount = 0, tfCount = 0, saCount = 0, expCount = 0;
+  for (const q of questions) {
+    if (q.options.length === 0 && q.tfItems.length === 0) {
+      if (tfInline[q.id] !== undefined) {
+        q.qType = "tf_single"; q.answer = tfInline[q.id]; tfCount++;
+      } else {
+        q.qType = "sa";
+        if (!q.shortAnswer && saAns[q.id]) q.shortAnswer = saAns[q.id];
+        if (q.shortAnswer) saCount++;
+      }
+    } else if (q.qType === "mcq") {
+      if (mcqInline[q.id] !== undefined) q.answer = mcqInline[q.id];
+      if (q.answer >= 0) mcqCount++;
+    } else if (q.qType === "tf") {
+      tfCount++;
+    }
+    if (!q.explanation && explanations[q.id]) q.explanation = explanations[q.id];
+    if (q.explanation) expCount++;
+  }
+  return { questions, mcqCount, tfCount, saCount, expCount, imgCount: 0 };
+}
+
 $("docxFile").addEventListener("change", async (e) => {
   const files = [...(e.target.files || [])];
   if (!files.length) return;
   const status = $("parseStatus");
   status.className = "parse-status";
-  status.innerHTML = `⏳ Đang phân tích ${files.length} file DOCX...`;
+  status.innerHTML = `⏳ Đang phân tích ${files.length} file (DOCX / PDF)...`;
   let summary = [];
   for (const file of files) {
     try {
-      const res = await parseDocx(file);
+      const isPdf = /\.pdf$/i.test(file.name) || file.type === "application/pdf";
+      const res = isPdf ? await parsePdf(file) : await parseDocx(file);
       if (!res.questions.length) { summary.push(`⚠️ ${esc(file.name)}: không thấy câu hỏi.`); continue; }
-      exams.push({ id: uid(), name: file.name.replace(/\.docx$/i, ""), createdAt: Date.now(), questions: res.questions });
+      exams.push({ id: uid(), name: file.name.replace(/\.(docx|pdf)$/i, ""), createdAt: Date.now(), questions: res.questions });
       summary.push(`✅ <b>${esc(file.name)}</b>: ${res.questions.length} câu (TN:${res.mcqCount} · Đ/S:${res.tfCount} · Ngắn:${res.saCount} · 🖼${res.imgCount} · 💡${res.expCount})`);
     } catch (err) {
       summary.push(`❌ ${esc(file.name)}: ${esc(err.message)}`);
@@ -743,7 +877,7 @@ $("docxFile").addEventListener("change", async (e) => {
   saveExams(); renderHome();
   status.className = "parse-status ok";
   status.innerHTML = summary.join("<br>");
-  toast(`Đã xử lý ${files.length} file DOCX!`, "success");
+  toast(`Đã xử lý ${files.length} file!`, "success");
   e.target.value = "";
 });
 
@@ -845,7 +979,7 @@ async function renderHome() {
 
   const grid = $("examGrid"); grid.innerHTML = "";
   if (!exams.length) {
-    grid.innerHTML = `<div class="empty-state"><h3>Chưa có đề thi nào</h3><p>Nhấn <b>📄 Thêm DOCX</b> để tải lên đề trắc nghiệm, đúng/sai hoặc trả lời ngắn.</p></div>`;
+    grid.innerHTML = `<div class="empty-state"><h3>Chưa có đề thi nào</h3><p>Nhấn <b>📄 Thêm DOCX / PDF</b> để tải lên đề trắc nghiệm, đúng/sai hoặc trả lời ngắn.</p></div>`;
   } else {
     exams.forEach(ex => {
       const mcq = ex.questions.filter(q => q.qType === "mcq").length;
