@@ -476,22 +476,36 @@ function showPage(id) {
    3) Trắc nghiệm chạy trạm: Câu N: ... + bảng/dòng A. B. C. D. + bảng đáp án lưới C1..C40
 ============================================================ */
 function parseAnswerTablesFromHtml(html) {
-  const mcq = {}, tfSingle = {}, sa = {};
-  if (!html) return { mcq, tfSingle, sa };
+  const mcq = {}, tfSingle = {}, sa = {}, explanations = {};
+  if (!html) return { mcq, tfSingle, sa, explanations };
   const doc = new DOMParser().parseFromString(html, "text/html");
 
   doc.querySelectorAll("table").forEach(table => {
     const rows = [...table.querySelectorAll("tr")];
     if (rows.length < 2) return;
 
-    // Kiểm tra bảng đáp án Trả lời ngắn (3 cột: Câu | Đáp án đúng | Giải thích chi tiết)
     const headerCells = [...rows[0].querySelectorAll("td, th")].map(c => c.textContent.trim().toLowerCase());
-    if (headerCells.length >= 2 && headerCells[0].includes("câu") && (headerCells[1].includes("đáp án") || headerCells[1].includes("trả lời"))) {
+
+    // Bảng 4 cột tổng hợp: Câu | Dạng | Đáp án đúng | Giải thích chi tiết
+    if (headerCells.length >= 3 && headerCells[0].includes("câu") && (headerCells[1].includes("dạng") || headerCells[2].includes("đáp án"))) {
+      const hasKindCol = headerCells[1].includes("dạng");
       for (let r = 1; r < rows.length; r++) {
         const cols = [...rows[r].querySelectorAll("td, th")].map(c => c.textContent.trim());
-        const mNum = cols[0].match(/^(?:Câu\s*)?(\d+)$/i);
-        if (mNum && cols[1]) {
-          sa[parseInt(mNum[1], 10)] = { answer: cols[1], explanation: cols[2] || "" };
+        const mNum = (cols[0] || "").match(/^(?:Câu\s*)?(\d+)$/i);
+        if (!mNum) continue;
+        const qid = parseInt(mNum[1], 10);
+        const kind = hasKindCol ? (cols[1] || "").toUpperCase() : "";
+        const ansRaw = hasKindCol ? (cols[2] || "").trim() : (cols[1] || "").trim();
+        const exp = hasKindCol ? (cols[3] || "").trim() : (cols[2] || "").trim();
+        if (exp) explanations[qid] = exp;
+
+        if (kind.includes("TN") || (!kind && /^[A-F]$/i.test(ansRaw))) {
+          if (/^[A-F]$/i.test(ansRaw)) mcq[qid] = ansRaw.toUpperCase().charCodeAt(0) - 65;
+        } else if (kind.includes("Đ/S") || kind.includes("D/S") || kind.includes("ĐÚNG") || /^(?:Đ|Đúng|S|Sai)$/i.test(ansRaw)) {
+          if (/^(?:Đ|Đúng|T|True)$/i.test(ansRaw)) tfSingle[qid] = true;
+          else if (/^(?:S|Sai|F|False)$/i.test(ansRaw)) tfSingle[qid] = false;
+        } else if (ansRaw) {
+          sa[qid] = { answer: ansRaw, explanation: exp };
         }
       }
       return;
@@ -521,7 +535,36 @@ function parseAnswerTablesFromHtml(html) {
       }
     }
   });
-  return { mcq, tfSingle, sa };
+  return { mcq, tfSingle, sa, explanations };
+}
+
+function guessMissingAnswer(q) {
+  if (q.qType === "mcq") {
+    if (q.answer >= 0) return false;
+    const qNorm = norm(q.question + " " + (q.explanation || ""));
+    let bestIdx = 0, bestScore = -1;
+    (q.options || []).forEach((opt, i) => {
+      const sc = singleMatchScore(norm(opt), qNorm);
+      if (sc > bestScore) { bestScore = sc; bestIdx = i; }
+    });
+    q.answer = bestIdx;
+    q.guessed = true;
+    return true;
+  }
+  if (q.qType === "tf_single") {
+    if (q.answer !== null && q.answer !== undefined) return false;
+    q.answer = !/\b(khong phai|sai|nham|khong dung)\b/.test(norm(q.question));
+    q.guessed = true;
+    return true;
+  }
+  if (q.qType === "sa") {
+    if (q.shortAnswer && q.shortAnswer.trim()) return false;
+    const m = q.question.match(/(?:là|gồm)\s+([^.?!]+)/i);
+    q.shortAnswer = m ? m[1].trim().slice(0, 80) : q.question.slice(0, 60);
+    q.guessed = true;
+    return true;
+  }
+  return false;
 }
 
 function parseExplanationsFromText(text) {
@@ -693,14 +736,18 @@ async function parseDocx(file) {
   const rawText = (await mammoth.extractRawText({ arrayBuffer: buf })).value || "";
 
   const qs = parseHtmlExam(htmlText);
-  const { mcq, tfSingle, sa } = parseAnswerTablesFromHtml(htmlText);
+  const { mcq, tfSingle, sa, explanations: tblExp } = parseAnswerTablesFromHtml(htmlText);
   const { explanations, tfInline, mcqInline } = parseExplanationsFromText(rawText);
 
-  let mcqCount = 0, tfCount = 0, saCount = 0, expCount = 0, imgCount = 0;
+  let mcqCount = 0, tfCount = 0, saCount = 0, expCount = 0, imgCount = 0, guessedCount = 0;
   for (const q of qs) {
+    if (!q.explanation && tblExp[q.id]) q.explanation = tblExp[q.id];
+    if (!q.explanation && explanations[q.id]) q.explanation = explanations[q.id];
+
     if (q.qType === "tf_single") {
       if (tfSingle[q.id] !== undefined) q.answer = tfSingle[q.id];
       else if (tfInline[q.id] !== undefined) q.answer = tfInline[q.id];
+      if (q.answer === null || q.answer === undefined) { if (guessMissingAnswer(q)) guessedCount++; }
       if (q.answer !== null) tfCount++;
     } else if (q.qType === "tf") {
       tfCount++;
@@ -710,20 +757,21 @@ async function parseDocx(file) {
         if (!q.shortAnswer) q.shortAnswer = sa[q.id].answer;
         if (!q.explanation && sa[q.id].explanation) q.explanation = sa[q.id].explanation;
       }
+      if (!q.shortAnswer) { if (guessMissingAnswer(q)) guessedCount++; }
       if (q.shortAnswer) saCount++;
     } else {
       if (mcq[q.id] !== undefined) q.answer = mcq[q.id];
       else if (mcqInline[q.id] !== undefined) q.answer = mcqInline[q.id];
+      if (q.answer < 0) { if (guessMissingAnswer(q)) guessedCount++; }
       if (q.answer >= 0) mcqCount++;
     }
-    if (!q.explanation && explanations[q.id]) q.explanation = explanations[q.id];
     if (q.explanation) expCount++;
     if (q.images?.length) {
       q.images = (await Promise.all(q.images.map(u => resizeDataUrl(u, 1000, 0.8)))).filter(Boolean);
       if (q.images.length) imgCount++;
     }
   }
-  return { questions: qs, mcqCount, tfCount, saCount, expCount, imgCount };
+  return { questions: qs, mcqCount, tfCount, saCount, expCount, imgCount, guessedCount };
 }
 
 
@@ -1049,7 +1097,7 @@ $("docxFile").addEventListener("change", async (e) => {
       const res = isPdf ? await parsePdf(file) : await parseDocx(file);
       if (!res.questions.length) { summary.push(`⚠️ ${esc(file.name)}: không thấy câu hỏi.`); continue; }
       exams.push({ id: uid(), name: file.name.replace(/\.(docx|pdf)$/i, ""), createdAt: Date.now(), questions: res.questions });
-      summary.push(`✅ <b>${esc(file.name)}</b>: ${res.questions.length} câu (TN:${res.mcqCount} · Đ/S:${res.tfCount} · Ngắn:${res.saCount} · 🖼${res.imgCount} · 💡${res.expCount})`);
+      summary.push(`✅ <b>${esc(file.name)}</b>: ${res.questions.length} câu (TN:${res.mcqCount} · Đ/S:${res.tfCount} · Ngắn:${res.saCount} · 🖼${res.imgCount} · 💡${res.expCount}${res.guessedCount ? ` · 🤖Đoán:${res.guessedCount}` : ""})`);
     } catch (err) {
       summary.push(`❌ ${esc(file.name)}: ${esc(err.message)}`);
     }
