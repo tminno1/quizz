@@ -96,7 +96,7 @@ main { max-width: 1150px; margin: 0 auto; padding: 24px 20px 60px; }
 @keyframes shimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
 .progress-text { color: var(--muted); font-size: .88em; margin: 0 0 14px; display: flex; justify-content: space-between; }
 
-/* --- BỐ CỤC 2 CỘT CHO CÂU CÓ ẢNH --- */
+/* --- BỐ CỤC 2 CỘT --- */
 .quiz-body { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin-bottom: 18px; align-items: start; }
 .quiz-body.no-image { grid-template-columns: 1fr; }
 .quiz-body.no-image .quiz-image-panel { display: none; }
@@ -106,10 +106,8 @@ main { max-width: 1150px; margin: 0 auto; padding: 24px 20px 60px; }
   display: flex; flex-direction: column; gap: 14px; align-items: center;
   max-height: 78vh; overflow-y: auto;
   position: sticky; top: 80px;
-  transition: opacity .25s;
 }
 .quiz-image-panel img { max-width: 100%; border-radius: 8px; box-shadow: 0 2px 10px rgba(0,0,0,.08); }
-.quiz-image-panel .img-caption { font-size: .82em; color: var(--muted); text-align: center; padding: 4px 8px; background: #f8fafc; border-radius: 6px; }
 @media (max-width: 768px) {
   .quiz-body { grid-template-columns: 1fr; }
   .quiz-image-panel { position: static; max-height: 38vh; }
@@ -326,7 +324,6 @@ main { max-width: 1150px; margin: 0 auto; padding: 24px 20px 60px; }
     <div class="progress-bar"><div class="progress-fill" id="progressFill"></div></div>
     <div class="progress-text"><span id="progressText"></span><span id="answeredText"></span></div>
 
-    <!-- Bố cục 2 cột: trái = ảnh, phải = câu hỏi -->
     <div class="quiz-body no-image" id="quizBody">
       <div class="quiz-image-panel" id="quizImagePanel"></div>
       <div class="quiz-question-panel">
@@ -376,9 +373,9 @@ main { max-width: 1150px; margin: 0 auto; padding: 24px 20px 60px; }
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
 <script>
-const LS_EXAMS = "quiz_exams_v3";
+const LS_EXAMS_LEGACY = "quiz_exams_v3";
 const LS_ACTIVE = "quiz_active_v3";
-const LS_HISTORY = "quiz_history_v3";
+const LS_HISTORY_LEGACY = "quiz_history_v3";
 const LS_STUDENT = "quiz_student_v3";
 
 if (window.pdfjsLib) {
@@ -393,8 +390,13 @@ let strokeBoundingBox = { minX: 0, minY: 0, maxX: 0, maxY: 0 };
 let ocrWorker = null, isProcessingOCR = false;
 let editingExamId = null;
 
+/* IndexedDB */
+let db = null, useIndexedDB = false;
+let activeSaveTimer = null;
+
 const $ = id => document.getElementById(id);
 const LETTERS = "ABCDEF";
+const DISPLAYABLE_TYPES = ["image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp", "image/bmp", "image/svg+xml"];
 
 /* ============================================================
    UTILITIES
@@ -420,22 +422,35 @@ function toast(msg, type = "") {
   setTimeout(() => el.remove(), 3600);
 }
 function letterOf(idx) { return LETTERS[idx] || String.fromCharCode(65 + idx); }
+function isDisplayableType(contentType) {
+  if (!contentType) return false;
+  return DISPLAYABLE_TYPES.includes(String(contentType).toLowerCase());
+}
 
-/* Nén ảnh base64 để tiết kiệm localStorage */
-async function resizeDataUrl(dataUrl, maxWidth = 900, quality = 0.78) {
+/* Nén ảnh: max 600px, quality 0.68, timeout 6s, bỏ qua ảnh EMF/WMF */
+async function resizeDataUrl(dataUrl, maxWidth = 600, quality = 0.68) {
+  const m = dataUrl.match(/^data:([^;]+);/);
+  if (m && !isDisplayableType(m[1])) {
+    console.warn("Bỏ qua ảnh không hiển thị được:", m[1]);
+    return null;
+  }
   return new Promise((resolve) => {
+    const timeout = setTimeout(() => resolve(dataUrl), 6000);
     const img = new Image();
     img.onload = () => {
-      let { width, height } = img;
-      if (width <= maxWidth && height <= maxWidth) { resolve(dataUrl); return; }
-      const scale = Math.min(1, maxWidth / Math.max(width, height));
-      const c = document.createElement("canvas");
-      c.width = Math.round(width * scale);
-      c.height = Math.round(height * scale);
-      c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
-      resolve(c.toDataURL("image/jpeg", quality));
+      clearTimeout(timeout);
+      try {
+        let { width, height } = img;
+        if (width <= maxWidth && height <= maxWidth) { resolve(dataUrl); return; }
+        const scale = Math.min(1, maxWidth / Math.max(width, height));
+        const c = document.createElement("canvas");
+        c.width = Math.round(width * scale);
+        c.height = Math.round(height * scale);
+        c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+        resolve(c.toDataURL("image/jpeg", quality));
+      } catch (e) { resolve(dataUrl); }
     };
-    img.onerror = () => resolve(dataUrl);
+    img.onerror = () => { clearTimeout(timeout); resolve(dataUrl); };
     img.src = dataUrl;
   });
 }
@@ -448,26 +463,179 @@ async function resizeCached(u) {
 }
 
 /* ============================================================
-   STORAGE
+   IndexedDB
 ============================================================ */
-function loadExams() { try { exams = JSON.parse(localStorage.getItem(LS_EXAMS) || "[]"); } catch (e) { exams = []; } }
-function saveExams() {
+async function openDB() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open("QuizMasterDB", 1);
+    req.onupgradeneeded = (e) => {
+      const d = e.target.result;
+      if (!d.objectStoreNames.contains("exams")) d.createObjectStore("exams", { keyPath: "id" });
+      if (!d.objectStoreNames.contains("history")) d.createObjectStore("history", { keyPath: "id" });
+    };
+    req.onsuccess = () => { db = req.result; resolve(db); };
+    req.onerror = () => reject(req.error);
+  });
+}
+async function dbGetAll(storeName) {
+  if (!db) return [];
+  return new Promise((resolve) => {
+    const tx = db.transaction(storeName, "readonly");
+    const req = tx.objectStore(storeName).getAll();
+    req.onsuccess = () => resolve(req.result || []);
+    req.onerror = () => resolve([]);
+  });
+}
+async function dbPutAll(storeName, items) {
+  if (!db) return;
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, "readwrite");
+    const store = tx.objectStore(storeName);
+    store.clear();
+    items.forEach(it => store.put(it));
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+async function dbPutOne(storeName, item) {
+  if (!db) return;
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, "readwrite");
+    tx.objectStore(storeName).put(item);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+async function dbDeleteOne(storeName, id) {
+  if (!db) return;
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, "readwrite");
+    tx.objectStore(storeName).delete(id);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+/* ============================================================
+   STORAGE (async persistence, sync in-memory API)
+============================================================ */
+async function initStorage() {
   try {
-    const json = JSON.stringify(exams);
-    const kb = new Blob([json]).size / 1024;
-    if (kb > 4200) toast(`Dữ liệu ${kb.toFixed(0)}KB gần đầy bộ nhớ. Xóa bớt đề cũ!`, "warn");
-    localStorage.setItem(LS_EXAMS, json);
+    await openDB();
+    useIndexedDB = true;
+    // Migration từ localStorage cũ
+    try {
+      const legacyExams = JSON.parse(localStorage.getItem(LS_EXAMS_LEGACY) || "[]");
+      if (legacyExams.length) {
+        const existing = await dbGetAll("exams");
+        if (!existing.length) {
+          console.log("Migrating", legacyExams.length, "exams from localStorage...");
+          await dbPutAll("exams", legacyExams);
+          localStorage.removeItem(LS_EXAMS_LEGACY);
+        }
+      }
+      const legacyHist = JSON.parse(localStorage.getItem(LS_HISTORY_LEGACY) || "[]");
+      if (legacyHist.length) {
+        const existing = await dbGetAll("history");
+        if (!existing.length) {
+          console.log("Migrating", legacyHist.length, "history from localStorage...");
+          await dbPutAll("history", legacyHist);
+          localStorage.removeItem(LS_HISTORY_LEGACY);
+        }
+      }
+    } catch (e) { console.warn("Migration error:", e); }
+    exams = await dbGetAll("exams");
+    console.log("Loaded", exams.length, "exams from IndexedDB");
   } catch (e) {
-    toast("Bộ nhớ trình duyệt đầy! Xóa bớt đề cũ.", "error");
-    console.warn(e);
+    console.warn("IndexedDB không khả dụng, dùng localStorage:", e);
+    useIndexedDB = false;
+    try { exams = JSON.parse(localStorage.getItem(LS_EXAMS_LEGACY) || "[]"); } catch (e2) { exams = []; }
   }
 }
-function loadHistory() { try { return JSON.parse(localStorage.getItem(LS_HISTORY) || "[]"); } catch (e) { return []; } }
-function saveHistory(h) { try { localStorage.setItem(LS_HISTORY, JSON.stringify(h)); } catch (e) {} }
-function pushHistory(rec) { const h = loadHistory(); h.push(rec); saveHistory(h); }
-function loadActive() { try { return JSON.parse(localStorage.getItem(LS_ACTIVE) || "null"); } catch (e) { return null; } }
-function saveActive() { if (activeTest) { try { localStorage.setItem(LS_ACTIVE, JSON.stringify(activeTest)); } catch (e) {} } }
-function clearActive() { localStorage.removeItem(LS_ACTIVE); activeTest = null; }
+
+let persistExamsTimer = null;
+function saveExams() {
+  clearTimeout(persistExamsTimer);
+  persistExamsTimer = setTimeout(() => {
+    if (useIndexedDB) {
+      dbPutAll("exams", exams).catch(err => {
+        console.error("Save exams failed:", err);
+        toast("Lỗi lưu đề: " + err.message, "error");
+      });
+    } else {
+      try { localStorage.setItem(LS_EXAMS_LEGACY, JSON.stringify(exams)); }
+      catch (e) { toast("Bộ nhớ đầy! Xóa bớt đề cũ.", "error"); }
+    }
+  }, 300);
+}
+
+async function loadHistory() {
+  if (useIndexedDB) return await dbGetAll("history");
+  try { return JSON.parse(localStorage.getItem(LS_HISTORY_LEGACY) || "[]"); } catch (e) { return []; }
+}
+async function saveHistory(h) {
+  if (useIndexedDB) { await dbPutAll("history", h); return; }
+  try { localStorage.setItem(LS_HISTORY_LEGACY, JSON.stringify(h)); } catch (e) {}
+}
+async function pushHistory(rec) {
+  if (useIndexedDB) { await dbPutOne("history", rec); return; }
+  const h = await loadHistory(); h.push(rec); await saveHistory(h);
+}
+
+/* Active test: localStorage NHƯNG strip ảnh (ảnh lookup từ exams) */
+function saveActive() {
+  if (!activeTest) return;
+  clearTimeout(activeSaveTimer);
+  activeSaveTimer = setTimeout(() => {
+    try {
+      const toSave = {
+        ...activeTest,
+        questions: activeTest.questions.map(q => ({ ...q, images: [] }))
+      };
+      localStorage.setItem(LS_ACTIVE, JSON.stringify(toSave));
+    } catch (e) {
+      console.warn("Save active failed:", e);
+    }
+  }, 250);
+}
+function saveActiveImmediate() {
+  if (!activeTest) return;
+  clearTimeout(activeSaveTimer);
+  try {
+    const toSave = {
+      ...activeTest,
+      questions: activeTest.questions.map(q => ({ ...q, images: [] }))
+    };
+    localStorage.setItem(LS_ACTIVE, JSON.stringify(toSave));
+  } catch (e) {}
+}
+function loadActive() {
+  try {
+    const active = JSON.parse(localStorage.getItem(LS_ACTIVE) || "null");
+    if (active && active.questions) {
+      // Khôi phục ảnh từ exam
+      const exam = exams.find(e => e.id === active.examId);
+      if (exam) {
+        active.questions.forEach(q => {
+          const origQ = exam.questions.find(oq => oq.id === q.id);
+          if (origQ && origQ.images && origQ.images.length) {
+            q.images = origQ.images;
+          }
+        });
+      }
+      if (active.examType === "image" && !active.imageData) {
+        const exam2 = exams.find(e => e.id === active.examId);
+        if (exam2 && exam2.imageData) active.imageData = exam2.imageData;
+      }
+    }
+    return active;
+  } catch (e) { return null; }
+}
+function clearActive() {
+  clearTimeout(activeSaveTimer);
+  localStorage.removeItem(LS_ACTIVE);
+  activeTest = null;
+}
 function loadStudent() { try { return JSON.parse(localStorage.getItem(LS_STUDENT) || "{}"); } catch (e) { return {}; } }
 function saveStudent(name, cls) { try { localStorage.setItem(LS_STUDENT, JSON.stringify({ name, cls })); } catch (e) {} }
 
@@ -499,11 +667,8 @@ initOCR();
    NORMALIZE / TOKENIZE
 ============================================================ */
 function norm(s) {
-  return String(s || "")
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/đ/g, "d").replace(/Đ/g, "D")
-    .toLowerCase();
+  return String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .replace(/đ/g, "d").replace(/Đ/g, "D").toLowerCase();
 }
 function tokenize(s) { return (String(s || "").toLowerCase().match(/[a-z0-9]+/g) || []); }
 
@@ -524,7 +689,6 @@ function splitAnswerKey(text) {
     }
   }
   if (idx === -1) {
-    // Heuristic: tìm đoạn có nhiều dòng dạng "N. X"
     for (let i = Math.floor(lines.length * 0.5); i < lines.length; i++) {
       if (/^(?:Câu\s+)?\d+\s*[.:\-–)]\s*[A-F]\b/.test(lines[i].trim())) {
         let cnt = 0;
@@ -538,27 +702,16 @@ function splitAnswerKey(text) {
     const cut = Math.floor(lines.length * 0.72);
     return { questionsText: lines.slice(0, cut).join("\n"), answersText: lines.slice(cut).join("\n"), found: false };
   }
-  return {
-    questionsText: lines.slice(0, idx).join("\n"),
-    answersText: lines.slice(idx).join("\n"),
-    found: true
-  };
+  return { questionsText: lines.slice(0, idx).join("\n"), answersText: lines.slice(idx).join("\n"), found: true };
 }
 
 function cleanOptionText(s) {
-  return String(s)
-    .replace(/\*\*([^*]+)\*\*/g, "$1")
-    .replace(/__([^_]+)__/g, "$1")
-    .replace(/<\/?[^>]+>/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
+  return String(s).replace(/\*\*([^*]+)\*\*/g, "$1").replace(/__([^_]+)__/g, "$1")
+    .replace(/<\/?[^>]+>/g, "").replace(/\s+/g, " ").trim();
 }
 
-/* Tìm marker A./B./C.… ở đầu dòng */
 function findOptionMarkers(body, newlineOnly) {
-  const re = newlineOnly
-    ? /(?:^|\n)\s*([A-F])\s*[.:)]\s*/g
-    : /\s([A-F])\s*[.:)]\s+/g;
+  const re = newlineOnly ? /(?:^|\n)\s*([A-F])\s*[.:)]\s*/g : /\s([A-F])\s*[.:)]\s+/g;
   const positions = [];
   let m;
   while ((m = re.exec(body)) !== null) {
@@ -572,12 +725,10 @@ function parseOptionsFromBody(body) {
   let positions = findOptionMarkers(body, true);
   if (positions.length < 2) positions = findOptionMarkers(body, false);
   if (positions.length < 2) return null;
-
   const questionText = body.slice(0, positions[0].start).trim();
   const options = positions.map((p, i) => {
     const end = i < positions.length - 1 ? positions[i + 1].start : body.length;
     let t = body.slice(p.textStart, end).trim();
-    // Cắt header Trạm/PHẦN nếu lẫn vào option cuối
     t = t.replace(/\n\s*(?:Trạm\s+\d+\s*:|PHẦN\s+[IVX0-9]+\s*:)[\s\S]*$/i, "").trim();
     return t;
   });
@@ -600,29 +751,21 @@ function parseQuestions(text) {
     const pos = m.index;
     let part = "";
     for (const p of parts) { if (p.index <= pos) part = p.label; else break; }
-
     const parsed = parseOptionsFromBody(body);
     if (!parsed) continue;
-
     const qRaw = parsed.questionText.trim();
     const rawOptions = parsed.options;
-
     let inlineAns = -1;
     const inlineMatch = qRaw.match(/(?:Đáp án|ĐA|Answer|Key)\s*[:：=\-]\s*\**\s*([A-F])\b/i)
                      || body.match(/(?:=>|→|➜)\s*\**\s*([A-F])\b/);
     if (inlineMatch) inlineAns = inlineMatch[1].toUpperCase().charCodeAt(0) - 65;
-
-    const cleanQ = qRaw
-      .replace(/\(?\s*(?:Đáp án|ĐA|Answer|Key)\s*[:：=\-]\s*[A-F]\s*\)?/ig, "")
-      .replace(/^Trạm\s+\d+\s*:[^\n]*\n?/i, "")
-      .trim().replace(/\s+/g, " ");
-
+    const cleanQ = qRaw.replace(/\(?\s*(?:Đáp án|ĐA|Answer|Key)\s*[:：=\-]\s*[A-F]\s*\)?/ig, "")
+      .replace(/^Trạm\s+\d+\s*:[^\n]*\n?/i, "").trim().replace(/\s+/g, " ");
     const parsedOpts = rawOptions.map((raw) => {
       let s = raw.replace(/\s+/g, " ").trim();
       let marker = false;
       const patterns = [
-        /^\s*[*✓✔☑▶►➤★☆●○■□◆◇]\s*/,
-        /\s*[*✓✔☑▶►➤★☆●○■□◆◇]\s*$/,
+        /^\s*[*✓✔☑▶►➤★☆●○■□◆◇]\s*/, /\s*[*✓✔☑▶►➤★☆●○■□◆◇]\s*$/,
         /\s*\((?:đúng|Đ|true|correct|chọn)\)\s*$/i,
         /\s*\[(?:Đ|đúng|D|True)\]\s*$/i,
         /^\s*\((?:đúng|Đ|true|correct)\)\s*/i
@@ -632,15 +775,10 @@ function parseQuestions(text) {
       }
       return { text: cleanOptionText(s), marker };
     });
-
     out.push({
-      id, part,
-      question: cleanQ,
-      options: parsedOpts.map(o => o.text),
+      id, part, question: cleanQ, options: parsedOpts.map(o => o.text),
       _optionMeta: parsedOpts.map(o => ({ marker: o.marker })),
-      answer: inlineAns,
-      answerSource: inlineAns >= 0 ? "inline" : "none",
-      images: []
+      answer: inlineAns, answerSource: inlineAns >= 0 ? "inline" : "none", images: []
     });
   }
   return out;
@@ -684,7 +822,7 @@ function parseAnswerKey(text) {
 }
 
 /* ============================================================
-   NHẬN DIỆN ĐÁP ÁN TỪ ĐỊNH DẠNG DOCX (BOLD/UNDERLINE/COLOR)
+   NHẬN DIỆN ĐÁP ÁN TỪ ĐỊNH DẠNG DOCX
 ============================================================ */
 function detectAnswersFromHtml(html) {
   const map = {};
@@ -720,9 +858,7 @@ function detectAnswersFromHtml(html) {
       const om = txt.match(/^([A-F])\s*[.:)]\s*(.+)/);
       if (om) {
         const letterIdx = om[1].charCodeAt(0) - 65;
-        if (isHighlighted(block)) {
-          if (map[currentQ] === undefined) map[currentQ] = letterIdx;
-        }
+        if (isHighlighted(block)) { if (map[currentQ] === undefined) map[currentQ] = letterIdx; }
       }
     });
   } catch (e) { console.warn("HTML detect error", e); }
@@ -740,7 +876,6 @@ function guessBestAnswer(q) {
   const qBigrams = new Set();
   for (let i = 0; i < qTokens.length - 1; i++) qBigrams.add(qTokens[i] + " " + qTokens[i+1]);
   const isNeg = /\b(khong|ngoai tru|tru)\b/.test(qNorm);
-
   const scores = opts.map((opt) => {
     const oNorm = norm(opt);
     const oTokens = tokenize(oNorm);
@@ -757,7 +892,6 @@ function guessBestAnswer(q) {
     if (oNorm === qNorm) score -= 30;
     return score;
   });
-
   if (isNeg) {
     let worstIdx = 0, worstScore = Infinity;
     scores.forEach((s, i) => {
@@ -785,39 +919,36 @@ function autoDetectAnswers(questions, htmlSource = null) {
       if (mIdx >= 0) { q.answer = mIdx; q.answerSource = "marker"; return; }
     }
     if (htmlMap[q.id] !== undefined) {
-      q.answer = htmlMap[q.id];
-      q.answerSource = "formatting";
-      return;
+      q.answer = htmlMap[q.id]; q.answerSource = "formatting"; return;
     }
     const g = guessBestAnswer(q);
-    q.answer = g.idx;
-    q.answerSource = "guessed";
-    q.guessScore = g.score;
+    q.answer = g.idx; q.answerSource = "guessed"; q.guessScore = g.score;
   });
 }
 
 /* ============================================================
    PARSE HTML (MAMMOTH) → CÂU HỎI + ẢNH THEO TRẠM
+   FIX: fallback ảnh mồ côi + logging chi tiết
 ============================================================ */
 function parseHtmlExam(html) {
   const doc = new DOMParser().parseFromString(html, "text/html");
   const body = doc.body;
 
-  const stations = {}; // tên trạm → { name, images }
+  const allImages = [...body.querySelectorAll("img")].map(i => i.src).filter(Boolean);
+  console.log("[parseHtmlExam] Tổng ảnh trong HTML:", allImages.length);
+
+  const stations = {};
   let currentStationKey = null;
   const questions = [];
   let currentQuestion = null;
 
   const blocks = body.querySelectorAll("p, h1, h2, h3, h4, h5, h6, li, td");
-
   for (const block of blocks) {
-    // Bỏ qua nếu block chứa các block-level con (sẽ được xử lý riêng)
     if (block.querySelector("p, h1, h2, h3, h4, h5, h6, li")) continue;
 
     const text = (block.textContent || "").trim();
     const imgs = [...block.querySelectorAll("img")];
 
-    // Bỏ qua page marker
     if (/^=====\s*Page\s+\d+\s*=====$/i.test(text)) continue;
 
     // Header Trạm
@@ -826,23 +957,24 @@ function parseHtmlExam(html) {
       currentStationKey = text;
       if (!stations[currentStationKey]) stations[currentStationKey] = { name: text, images: [] };
       imgs.forEach(img => stations[currentStationKey].images.push(img.src));
+      if (imgs.length) console.log("[parseHtmlExam] Trạm:", text, "→ +", imgs.length, "ảnh (inline)");
       continue;
     }
 
     // Câu hỏi
     const qMatch = text.match(/^Câu\s+(\d+)\s*[.:)]\s*([\s\S]+)/i);
     if (qMatch) {
+      const images = currentStationKey ? [...stations[currentStationKey].images] : [];
+      imgs.forEach(img => { if (!images.includes(img.src)) images.push(img.src); });
       currentQuestion = {
         id: parseInt(qMatch[1], 10),
         question: qMatch[2].trim(),
         options: [],
         part: currentStationKey ? stations[currentStationKey].name : "",
-        images: currentStationKey ? [...stations[currentStationKey].images] : []
+        images: images
       };
-      imgs.forEach(img => {
-        if (!currentStationKey) currentQuestion.images.push(img.src);
-      });
       questions.push(currentQuestion);
+      if (images.length) console.log("[parseHtmlExam] Câu", currentQuestion.id, "→", images.length, "ảnh");
       continue;
     }
 
@@ -853,17 +985,23 @@ function parseHtmlExam(html) {
       continue;
     }
 
-    // Block chỉ có ảnh → gắn vào trạm hiện tại
+    // Block chỉ có ảnh
     if (imgs.length && !text) {
       if (currentStationKey && stations[currentStationKey]) {
         imgs.forEach(img => stations[currentStationKey].images.push(img.src));
+        console.log("[parseHtmlExam] Trạm:", currentStationKey, "→ +", imgs.length, "ảnh (block)");
       } else if (currentQuestion) {
-        imgs.forEach(img => currentQuestion.images.push(img.src));
+        imgs.forEach(img => {
+          if (!currentQuestion.images.includes(img.src)) currentQuestion.images.push(img.src);
+        });
+        console.log("[parseHtmlExam] Câu", currentQuestion.id, "→ +", imgs.length, "ảnh (block)");
+      } else {
+        console.warn("[parseHtmlExam] Ảnh mồ côi ở đầu document:", imgs.length);
       }
       continue;
     }
 
-    // Văn bản khác (tiếp nối câu/đáp án)
+    // Text tiếp nối
     if (currentQuestion && text && !/^(PHẦN|Trạm)/i.test(text)) {
       if (currentQuestion.options.length > 0) {
         currentQuestion.options[currentQuestion.options.length - 1] += " " + text;
@@ -873,21 +1011,51 @@ function parseHtmlExam(html) {
     }
   }
 
-  // Gắn ảnh trạm vào câu hỏi (nếu ảnh đến sau câu)
+  // Gắn ảnh trạm vào tất cả câu hỏi trong trạm (post-process)
   questions.forEach(q => {
     if (q.part && stations[q.part] && stations[q.part].images.length) {
       const existing = new Set(q.images || []);
       stations[q.part].images.forEach(img => {
-        if (!existing.has(img)) {
-          q.images = q.images || [];
-          q.images.push(img);
-          existing.add(img);
-        }
+        if (!existing.has(img)) { q.images = q.images || []; q.images.push(img); existing.add(img); }
       });
     }
   });
 
-  return { questions, stations };
+  // FALLBACK: ảnh mồ côi → gán cho trạm không có ảnh
+  const assignedImages = new Set();
+  Object.values(stations).forEach(s => s.images.forEach(i => assignedImages.add(i)));
+  questions.forEach(q => (q.images || []).forEach(i => assignedImages.add(i)));
+  const orphanImages = allImages.filter(i => !assignedImages.has(i));
+  if (orphanImages.length > 0) {
+    console.log("[parseHtmlExam] Ảnh mồ côi:", orphanImages.length);
+    const stationKeys = Object.keys(stations);
+    const stationsWithoutImg = stationKeys.filter(k => stations[k].images.length === 0);
+    if (stationsWithoutImg.length > 0) {
+      const perStation = Math.ceil(orphanImages.length / stationsWithoutImg.length);
+      stationsWithoutImg.forEach((sk, idx) => {
+        const slice = orphanImages.slice(idx * perStation, (idx + 1) * perStation);
+        stations[sk].images.push(...slice);
+        console.log("[parseHtmlExam] Gán", slice.length, "ảnh mồ côi cho", sk);
+      });
+      // Re-assign
+      questions.forEach(q => {
+        if (q.part && stations[q.part]) {
+          const existing = new Set(q.images || []);
+          stations[q.part].images.forEach(img => {
+            if (!existing.has(img)) { q.images = q.images || []; q.images.push(img); existing.add(img); }
+          });
+        }
+      });
+    } else if (questions.length > 0 && questions[0].images.length === 0) {
+      questions[0].images = orphanImages;
+      console.log("[parseHtmlExam] Không có trạm, gán ảnh mồ côi cho câu 1");
+    }
+  }
+
+  const qWithImg = questions.filter(q => q.images && q.images.length).length;
+  console.log("[parseHtmlExam] Kết quả:", questions.length, "câu,", Object.keys(stations).length, "trạm,", qWithImg, "câu có ảnh");
+
+  return { questions, stations, allImages };
 }
 
 /* ============================================================
@@ -896,7 +1064,6 @@ function parseHtmlExam(html) {
 async function parseDocx(file) {
   const buf = await file.arrayBuffer();
 
-  // HTML có ảnh base64
   const htmlRes = await mammoth.convertToHtml({ arrayBuffer: buf }, {
     convertImage: mammoth.images.imgElement(function(image) {
       return image.read("base64").then(function(imageBuffer) {
@@ -905,40 +1072,37 @@ async function parseDocx(file) {
     })
   });
   const htmlText = htmlRes.value || "";
+  console.log("[parseDocx] mammoth messages:", htmlRes.messages);
 
-  // Raw text cho bảng đáp án
   const rawRes = await mammoth.extractRawText({ arrayBuffer: buf });
   const rawText = rawRes.value || "";
 
-  // Parse từ HTML (chính xác cấu trúc + ảnh)
   const htmlParsed = parseHtmlExam(htmlText);
   let qs = htmlParsed.questions;
 
-  // Fallback: nếu HTML không có câu nào, parse từ text
   if (!qs.length) {
+    console.warn("[parseDocx] HTML parse rỗng, fallback sang raw text");
     const { questionsText } = splitAnswerKey(rawText);
     qs = parseQuestions(questionsText);
   }
 
-  // Tách bảng đáp án từ raw text
   const { answersText, found } = splitAnswerKey(rawText);
   const keyAns = parseAnswerKey(answersText);
   let keyCount = 0;
   qs.forEach(q => {
     if (keyAns[q.id] !== undefined && q.answer < 0) {
-      q.answer = keyAns[q.id];
-      q.answerSource = "key";
-      keyCount++;
+      q.answer = keyAns[q.id]; q.answerSource = "key"; keyCount++;
     }
   });
-
-  // Nhận diện đáp án còn lại
   autoDetectAnswers(qs, htmlText);
 
-  // Nén ảnh
+  // Nén ảnh (bỏ qua ảnh EMF/WMF)
+  let skippedImages = 0;
   for (const q of qs) {
     if (q.images && q.images.length) {
-      q.images = await Promise.all(q.images.map(u => resizeCached(u)));
+      const resized = await Promise.all(q.images.map(u => resizeCached(u)));
+      skippedImages += resized.filter(u => u === null).length;
+      q.images = resized.filter(u => u !== null);
     }
   }
 
@@ -948,7 +1112,7 @@ async function parseDocx(file) {
   const imgCount = qs.filter(q => q.images && q.images.length).length;
   qs.forEach(q => delete q._optionMeta);
 
-  return { questions: qs, keyCount, autoCount, guessCount, noAns, keyFound: found, imgCount };
+  return { questions: qs, keyCount, autoCount, guessCount, noAns, keyFound: found, imgCount, skippedImages, totalImages: htmlParsed.allImages.length };
 }
 
 /* ============================================================
@@ -984,7 +1148,6 @@ async function extractPdfText(file) {
   }
   const avgPerPage = totalChars / Math.max(1, pdf.numPages);
   if (avgPerPage > 40) return { text: fullText, usedOCR: false, pages: pdf.numPages };
-
   if (!ocrWorker) await initOCR();
   if (!ocrWorker) throw new Error("Không có lớp text và không khởi tạo được OCR.");
   let ocrText = "";
@@ -1006,28 +1169,20 @@ async function parsePdfFile(file) {
   const status = $("parseStatus");
   status.className = "parse-status";
   status.innerHTML = "⏳ Đang đọc file PDF...";
-
   const { text, usedOCR, pages } = await extractPdfText(file);
   const { questionsText, answersText, found } = splitAnswerKey(text);
   const qs = parseQuestions(questionsText);
   if (!qs.length) throw new Error("Không nhận diện được câu hỏi trong PDF.");
-
   const keyAns = parseAnswerKey(answersText);
   let keyCount = 0;
   qs.forEach(q => {
-    if (keyAns[q.id] !== undefined) {
-      q.answer = keyAns[q.id];
-      q.answerSource = "key";
-      keyCount++;
-    }
+    if (keyAns[q.id] !== undefined) { q.answer = keyAns[q.id]; q.answerSource = "key"; keyCount++; }
   });
   autoDetectAnswers(qs, null);
-
   const guessCount = qs.filter(q => q.answerSource === "guessed").length;
   const autoCount = qs.filter(q => q.answer >= 0 && q.answerSource !== "key" && q.answerSource !== "guessed").length;
   const noAns = qs.filter(q => q.answer < 0).length;
   qs.forEach(q => delete q._optionMeta);
-
   return { questions: qs, keyCount, autoCount, guessCount, noAns, keyFound: found, usedOCR, pages };
 }
 
@@ -1049,10 +1204,20 @@ $("docxFile").addEventListener("change", async (e) => {
     exams.push(exam);
     saveExams();
     renderHome();
-    status.className = "parse-status " + (res.guessCount ? "warn" : "ok");
-    status.innerHTML = `✅ DOCX: <b>${res.questions.length}</b> câu — Bảng đáp án: ${res.keyCount}, Tự động: ${res.autoCount}, 🤖 Suy đoán: ${res.guessCount}${res.imgCount ? `, 📷 ${res.imgCount} câu có ảnh` : ""}`;
+    status.className = "parse-status " + (res.guessCount || res.skippedImages ? "warn" : "ok");
+    status.innerHTML = `✅ DOCX: <b>${res.questions.length}</b> câu — Bảng đáp án: ${res.keyCount}, Tự động: ${res.autoCount}, 🤖 Suy đoán: ${res.guessCount}`
+      + (res.totalImages ? ` — 📷 Tìm thấy ${res.totalImages} ảnh, ${res.imgCount} câu có ảnh` : " — ⚠️ Không tìm thấy ảnh nào")
+      + (res.skippedImages ? ` — ⚠️ Bỏ qua ${res.skippedImages} ảnh không hiển thị được (EMF/WMF)` : "");
     if (res.guessCount) toast(`Có ${res.guessCount} câu đáp án do AI suy đoán — bấm 👁️ để kiểm tra`, "warn");
     else toast("Đã thêm đề DOCX!", "success");
+    // Debug
+    console.log("[DOCX parsed]", {
+      total: res.questions.length,
+      withImages: res.imgCount,
+      totalImages: res.totalImages,
+      skippedImages: res.skippedImages,
+      sample: res.questions.slice(0, 3).map(q => ({ id: q.id, part: q.part, images: (q.images || []).length }))
+    });
   } catch (err) {
     status.className = "parse-status error";
     status.textContent = "❌ Lỗi DOCX: " + err.message;
@@ -1090,9 +1255,8 @@ $("pdfFile").addEventListener("change", async (e) => {
 /* ============================================================
    HOME RENDER
 ============================================================ */
-function renderHome() {
-  loadExams();
-  const hist = loadHistory();
+async function renderHome() {
+  const hist = await loadHistory();
   const avg = hist.length ? (hist.reduce((s, r) => s + (parseFloat(r.score) || 0), 0) / hist.length).toFixed(1) : "—";
   $("statsGrid").innerHTML = `
     <div class="stat-card"><div class="num">${exams.length}</div><div class="label">Đề thi</div></div>
@@ -1185,7 +1349,7 @@ function deleteExam(id) {
 }
 
 /* ============================================================
-   EXAM DETAIL: XEM & SỬA ĐÁP ÁN + ẢNH
+   EXAM DETAIL
 ============================================================ */
 function sourceTag(q) {
   if (q.answerSource === "key") return `<span class="tag">Bảng đáp án</span>`;
@@ -1200,15 +1364,13 @@ function sourceTag(q) {
 function openExamDetail(examId) {
   const ex = exams.find(e => e.id === examId); if (!ex) return;
   editingExamId = examId;
-
   $("detailTitle").textContent = "👁️ " + ex.name;
   const guessed = ex.questions.filter(q => q.answerSource === "guessed").length;
   const withAns = ex.questions.filter(q => q.answer >= 0).length;
   const imgQs = ex.questions.filter(q => q.images && q.images.length).length;
-  $("detailMeta").textContent = `${ex.questions.length} câu · ${withAns} đáp án · ${guessed} câu AI suy đoán${imgQs ? ` · 📷 ${imgQs} câu có ảnh` : ""}. Tick lại đáp án nếu cần rồi bấm "Lưu thay đổi".`;
+  $("detailMeta").textContent = `${ex.questions.length} câu · ${withAns} đáp án · ${guessed} câu AI suy đoán${imgQs ? ` · 📷 ${imgQs} câu có ảnh` : " · ⚠️ Không có ảnh"}. Tick lại đáp án nếu cần rồi bấm "Lưu thay đổi".`;
 
   const onlyGuessed = $("onlyGuessed")?.checked || false;
-
   $("detailList").innerHTML = ex.questions.map((q, idx) => {
     const hidden = onlyGuessed && q.answerSource !== "guessed" ? 'style="display:none;"' : "";
     const imgHtml = (q.images && q.images.length)
@@ -1233,9 +1395,7 @@ function openExamDetail(examId) {
   showPage("detail");
 }
 
-$("onlyGuessed").addEventListener("change", () => {
-  if (editingExamId) openExamDetail(editingExamId);
-});
+$("onlyGuessed").addEventListener("change", () => { if (editingExamId) openExamDetail(editingExamId); });
 
 $("reGuessBtn").addEventListener("click", () => {
   const ex = exams.find(e => e.id === editingExamId); if (!ex) return;
@@ -1243,9 +1403,7 @@ $("reGuessBtn").addEventListener("click", () => {
   ex.questions.forEach(q => {
     if (q.answerSource === "guessed" || q.answerSource === "none") {
       const g = guessBestAnswer(q);
-      q.answer = g.idx;
-      q.answerSource = "guessed";
-      q.guessScore = g.score;
+      q.answer = g.idx; q.answerSource = "guessed"; q.guessScore = g.score;
       reCount++;
     }
   });
@@ -1294,7 +1452,6 @@ function openConfig(examId) {
       ${noAns ? `<div class="parse-status warn">⚠️ Có <b>${noAns}</b> câu chưa có đáp án. Hãy bấm 👁️ để chọn.</div>` : ""}
       ${guessed ? `<div class="parse-status warn">🤖 Có <b>${guessed}</b> câu đáp án do AI suy đoán. Nên bấm 👁️ kiểm tra trước khi làm.</div>` : ""}
       ${hasStations ? `<div class="parse-status ok">📷 Đề có ảnh theo Trạm — sẽ hiển thị bố cục 2 cột (ảnh trái, câu hỏi phải).</div>` : ""}
-
       <div class="modal-row">
         <label>Số câu hỏi (Tối đa ${ex.questions.length})</label>
         <input type="number" id="cfgCount" class="form-input" min="1" max="${ex.questions.length}" value="${ex.questions.length}" ${isImg ? "disabled" : ""}>
@@ -1340,7 +1497,6 @@ function openConfig(examId) {
 
 function startTest(exam, cfg) {
   let pool = [...exam.questions];
-
   if (cfg.shuffleQ) {
     const hasStations = pool.some(q => q.part && q.images && q.images.length);
     if (hasStations) {
@@ -1391,7 +1547,7 @@ function startTest(exam, cfg) {
 }
 
 /* ============================================================
-   QUIZ RENDER (2 cột nếu câu có ảnh)
+   QUIZ RENDER
 ============================================================ */
 function renderQuiz() {
   if (!activeTest) return;
@@ -1399,17 +1555,20 @@ function renderQuiz() {
   const q = t.questions[t.current];
   const sel = t.answers[q.id];
 
-  // Ảnh cho câu hiện tại
+  // Ảnh: ưu tiên exam type image, rồi q.images, rồi lookup từ exam
   let images = [];
   if (t.examType === "image" && t.imageData) images = [t.imageData];
   else if (q.images && q.images.length) images = q.images;
+  else {
+    const exam = exams.find(e => e.id === t.examId);
+    const origQ = exam?.questions?.find(oq => oq.id === q.id);
+    if (origQ && origQ.images && origQ.images.length) images = origQ.images;
+  }
 
   const bodyEl = $("quizBody");
   const panel = $("quizImagePanel");
-
   if (images.length) {
     bodyEl.classList.remove("no-image");
-    // Tránh re-render nếu ảnh không đổi (giữ scroll position)
     const imgKey = images.join("|");
     if (panel.dataset.imgKey !== imgKey) {
       panel.dataset.imgKey = imgKey;
@@ -1473,7 +1632,7 @@ $("submitBtn").onclick = () => {
 };
 
 /* ============================================================
-   ⌨️ PHÍM TẮT: A-F chọn đáp án, ←/→ chuyển câu, Enter nộp bài
+   PHÍM TẮT
 ============================================================ */
 document.addEventListener("keydown", (e) => {
   if (!document.getElementById("page-quiz").classList.contains("active")) return;
@@ -1483,8 +1642,6 @@ document.addEventListener("keydown", (e) => {
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
 
   const key = e.key;
-
-  // A-F chọn đáp án
   if (/^[a-fA-F]$/.test(key)) {
     const idx = key.toUpperCase().charCodeAt(0) - 65;
     const q = activeTest.questions[activeTest.current];
@@ -1500,25 +1657,9 @@ document.addEventListener("keydown", (e) => {
     }
     return;
   }
-
-  // Enter nộp bài
-  if (key === "Enter") {
-    e.preventDefault();
-    $("submitBtn").click();
-    return;
-  }
-
-  // ←/→ chuyển câu
-  if (key === "ArrowLeft") {
-    e.preventDefault();
-    if (activeTest.current > 0) { activeTest.current--; saveActive(); renderQuiz(); }
-    return;
-  }
-  if (key === "ArrowRight") {
-    e.preventDefault();
-    if (activeTest.current < activeTest.questions.length - 1) { activeTest.current++; saveActive(); renderQuiz(); }
-    return;
-  }
+  if (key === "Enter") { e.preventDefault(); $("submitBtn").click(); return; }
+  if (key === "ArrowLeft") { e.preventDefault(); if (activeTest.current > 0) { activeTest.current--; saveActive(); renderQuiz(); } return; }
+  if (key === "ArrowRight") { e.preventDefault(); if (activeTest.current < activeTest.questions.length - 1) { activeTest.current++; saveActive(); renderQuiz(); } return; }
 });
 
 /* ============================================================
@@ -1537,21 +1678,28 @@ function stopTimer() { if (timerInterval) { clearInterval(timerInterval); timerI
 /* ============================================================
    SUBMIT & RESULT
 ============================================================ */
-function submitTest() {
+async function submitTest() {
   const t = activeTest;
   t.submitted = true;
   t.submittedAt = Date.now();
 
   let correct = 0, graded = 0;
   t.questions.forEach(q => {
-    if (q.answer >= 0) {
-      graded++;
-      if (t.answers[q.id] === q.answer) correct++;
-    }
+    if (q.answer >= 0) { graded++; if (t.answers[q.id] === q.answer) correct++; }
   });
   const score = graded ? (correct / graded * 10).toFixed(1) : "N/A";
 
-  pushHistory({
+  // Đảm bảo history lưu ảnh đầy đủ (lookup lại từ exam nếu bị strip)
+  const exam = exams.find(e => e.id === t.examId);
+  const fullQuestions = t.questions.map(q => {
+    if ((!q.images || !q.images.length) && exam) {
+      const origQ = exam.questions.find(oq => oq.id === q.id);
+      if (origQ && origQ.images) return { ...q, images: origQ.images };
+    }
+    return q;
+  });
+
+  await pushHistory({
     id: uid(),
     studentName: t.studentName || "Sinh viên",
     studentClass: t.studentClass || "",
@@ -1561,13 +1709,13 @@ function submitTest() {
     submittedAt: t.submittedAt,
     startedAt: t.startedAt,
     correct, graded, score,
-    questions: t.questions,
+    questions: fullQuestions,
     answers: t.answers
   });
 
   clearActive();
   stopTimer();
-  renderResult({ ...t, correct, graded, score });
+  renderResult({ ...t, questions: fullQuestions, correct, graded, score });
   showPage("result");
 }
 
@@ -1815,7 +1963,6 @@ $("imageUpload").addEventListener("change", (e) => {
       if (width > MAX_WIDTH) { height = Math.round((height * MAX_WIDTH) / width); width = MAX_WIDTH; }
       canvas.width = width; canvas.height = height;
       ctx.drawImage(img, 0, 0, width, height);
-
       showPage("editor");
       $("imgExamName").value = file.name.replace(/\.[^/.]+$/, "");
       $("imgQuestion").value = "Đây là chi tiết gì?";
@@ -1842,11 +1989,9 @@ function enhanceImage(sourceCanvas, bbox, mode = "white") {
   let h = Math.min(canvas.height, bbox.maxY + PAD) - y;
   if (w < 80) { x = Math.max(0, x - (80 - w) / 2); w = 80; }
   if (h < 80) { y = Math.max(0, y - (80 - h) / 2); h = 80; }
-
   const size = Math.max(w, h) + 60;
   const startX = x - (size - w) / 2;
   const startY = y - (size - h) / 2;
-
   const SCALE = 3;
   const temp = document.createElement("canvas");
   temp.width = size * SCALE;
@@ -1855,10 +2000,8 @@ function enhanceImage(sourceCanvas, bbox, mode = "white") {
   tCtx.fillStyle = "#ffffff";
   tCtx.fillRect(0, 0, temp.width, temp.height);
   tCtx.drawImage(sourceCanvas, startX, startY, size, size, 0, 0, temp.width, temp.height);
-
   const imgData = tCtx.getImageData(0, 0, temp.width, temp.height);
   const data = imgData.data;
-
   let isWhiteText = (mode === "white");
   if (mode === "auto") {
     let sum = 0;
@@ -1866,7 +2009,6 @@ function enhanceImage(sourceCanvas, bbox, mode = "white") {
     const avg = sum / (data.length / 4);
     isWhiteText = avg < 384;
   }
-
   for (let i = 0; i < data.length; i += 4) {
     const r = data[i], g = data[i + 1], b = data[i + 2];
     const brightness = 0.299 * r + 0.587 * g + 0.114 * b;
@@ -1896,37 +2038,29 @@ function rotateCanvas(sourceCanvas, angle) {
 async function processErasedRegion() {
   if (!activeInputId) { toast("Hãy click chọn ô nhập liệu (VD: Đáp án A) trước khi xóa!", "warn"); return; }
   if (isProcessingOCR || !ocrWorker || !bgImage) return;
-
   isProcessingOCR = true;
   const loader = $("ocrCursorLoader");
   loader.style.display = "block";
   loader.style.left = Math.max(10, (strokeBoundingBox.minX + strokeBoundingBox.maxX) / 2) + "px";
   loader.style.top = Math.max(10, strokeBoundingBox.minY - 40) + "px";
   loader.textContent = "Đang đọc chữ...";
-
   try {
     const mode = $("textColorMode").value;
     const enhancedCanvas = enhanceImage(bgImage, strokeBoundingBox, mode);
     const anglesToTry = [0, 90, 45, 135, 180, 270];
     let bestResult = { text: "", confidence: 0 };
     let bestAngle = 0;
-
     const cleanText = (str) => str
       .replace(/[^a-zA-Z0-9àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđĐ\s]/g, "")
       .replace(/\s+/g, " ").trim();
-
     for (const angle of anglesToTry) {
       const rotated = angle === 0 ? enhancedCanvas : rotateCanvas(enhancedCanvas, angle);
       const ret = await ocrWorker.recognize(rotated);
       const text = cleanText(ret.data.text);
       const conf = ret.data.confidence;
-      if (conf > bestResult.confidence && text.length > 0) {
-        bestResult = { text, confidence: conf };
-        bestAngle = angle;
-      }
+      if (conf > bestResult.confidence && text.length > 0) { bestResult = { text, confidence: conf }; bestAngle = angle; }
       if (bestResult.confidence > 80) break;
     }
-
     if (bestResult.text.length > 0) {
       const input = $(activeInputId);
       input.value = input.value ? input.value + " " + bestResult.text : bestResult.text;
@@ -1952,7 +2086,6 @@ $("autoEraseBtn").onclick = async () => {
     const ret = await ocrWorker.recognize(canvas);
     const words = ret.data.words.filter(w => w.confidence > 30);
     if (!words.length) { toast("Không tìm thấy chữ!", "warn"); return; }
-
     function getBgColor(x0, y0, x1, y1) {
       const px = x0 - 2, py = y0 - 2, pw = (x1 - x0) + 4, ph = (y1 - y0) + 4;
       if (px < 0 || py < 0 || pw <= 0 || ph <= 0 || px + pw > canvas.width || py + ph > canvas.height) return "#ffffff";
@@ -1969,7 +2102,6 @@ $("autoEraseBtn").onclick = async () => {
         return count > 0 ? `rgb(${Math.round(r / count)},${Math.round(g / count)},${Math.round(b / count)})` : "#ffffff";
       } catch (e) { return "#ffffff"; }
     }
-
     const uniqueWords = new Set();
     words.forEach(w => {
       const { x0, y0, x1, y1 } = w.bbox;
@@ -1977,7 +2109,6 @@ $("autoEraseBtn").onclick = async () => {
       ctx.fillStyle = getBgColor(x0, y0, x1, y1);
       ctx.fillRect(x0 - 2, y0 - 2, (x1 - x0) + 4, (y1 - y0) + 4);
     });
-
     const chipsContainer = $("ocrChips");
     chipsContainer.innerHTML = "";
     uniqueWords.forEach(text => {
@@ -2007,7 +2138,6 @@ $("saveImageExamBtn").onclick = () => {
   const opts = [$("imgOptA").value.trim(), $("imgOptB").value.trim(), $("imgOptC").value.trim(), $("imgOptD").value.trim()];
   const correctIdx = parseInt(document.querySelector('input[name="correctOpt"]:checked').value, 10);
   if (!name || !qText || opts.some(o => !o)) { alert("Vui lòng nhập đủ tên đề, câu hỏi và 4 đáp án!"); return; }
-
   const newExam = {
     id: uid(), name, type: "image", sourceType: "image",
     createdAt: Date.now(),
@@ -2027,8 +2157,8 @@ $("saveImageExamBtn").onclick = () => {
 /* ============================================================
    HISTORY
 ============================================================ */
-function renderHistory() {
-  const h = loadHistory();
+async function renderHistory() {
+  const h = await loadHistory();
   const el = $("historyList");
   if (!h.length) {
     el.innerHTML = `<div class="empty-state"><div class="emoji">📭</div><h3>Chưa có bài nộp nào</h3><p>Hãy làm bài đầu tiên!</p></div>`;
@@ -2046,20 +2176,20 @@ function viewHistoryDetail(r) {
   showPage("result");
 }
 
-function clearHistory() {
+async function clearHistory() {
   if (!confirm("Xóa toàn bộ lịch sử nộp bài?")) return;
-  saveHistory([]);
+  await saveHistory([]);
   renderHistory();
   renderHome();
   toast("Đã xóa lịch sử", "success");
 }
 
 /* ============================================================
-   INIT
+   INIT (async vì IndexedDB)
 ============================================================ */
-(function init() {
-  loadExams();
-  renderHome();
+(async function init() {
+  await initStorage();
+  await renderHome();
 
   const active = loadActive();
   if (active) {
