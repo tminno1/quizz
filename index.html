@@ -728,13 +728,35 @@ async function parseDocx(file) {
 
 
 /* ============================================================
-   PARSER CHO FILE PDF (SỬ DỤNG PDF.JS) — HỖ TRỢ PDF CÓ ẢNH CHÈN & BẢNG 4 CỘT
+   PARSER CHO FILE PDF (SỬ DỤNG PDF.JS) — KÈM TỰ ĐỘNG CHỤP HÌNH TỪNG TRẠM
 ============================================================ */
+async function renderPdfPageRegionToDataUrl(page, yTop, yBottom, scale = 1.6) {
+  const viewport = page.getViewport({ scale });
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.round(viewport.width);
+  canvas.height = Math.round(viewport.height);
+  const ctx = canvas.getContext("2d");
+  await page.render({ canvasContext: ctx, viewport }).promise;
+
+  // Chuyển tọa độ PDF (gốc dưới-trái) sang tọa độ Canvas (gốc trên-trái)
+  const h = viewport.height;
+  const topPx = Math.max(0, Math.floor((yTop - 8) * scale));
+  const botPx = Math.min(h, Math.ceil((yBottom + 8) * scale));
+  const cropH = Math.max(80, botPx - topPx);
+
+  const crop = document.createElement("canvas");
+  crop.width = canvas.width;
+  crop.height = cropH;
+  crop.getContext("2d").drawImage(canvas, 0, topPx, canvas.width, cropH, 0, 0, canvas.width, cropH);
+  return crop.toDataURL("image/jpeg", 0.82);
+}
+
 async function parsePdf(file) {
   if (!window.pdfjsLib) throw new Error("Thư viện PDF.js chưa tải được (kiểm tra kết nối mạng).");
   const buf = await file.arrayBuffer();
   const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
   let fullText = "";
+  const pageImages = {}; // pageNum -> dataUrl
 
   for (let i = 1; i <= pdf.numPages; i++) {
     const page = await pdf.getPage(i);
@@ -756,8 +778,18 @@ async function parsePdf(file) {
     }
     buckets.sort((a, b) => b.y - a.y);
 
+    let hasStation = false;
+    let firstTableY = null;
+
     const pageLines = buckets.map(b => {
       b.items.sort((a, c) => a.x - c.x);
+      const rawLine = b.items.map(it => it.str).join(" ").trim();
+      if (/^Trạm\s+\d+/i.test(rawLine)) hasStation = true;
+      if (firstTableY === null && /^Câu\s+\d+/i.test(rawLine)) {
+        // y tính từ trên xuống trên viewport scale 1.0
+        firstTableY = viewport.height - b.y;
+      }
+
       const filtered = b.items.filter(it => {
         const isStandaloneNum = /^-?\d+[.!]*$/.test(it.str);
         const hasCâu = b.items.some(k => /^Câu$/i.test(k.str));
@@ -782,10 +814,20 @@ async function parsePdf(file) {
       return line.trim();
     }).filter(Boolean);
 
+    // Nếu trang có Trạm, tự động chụp phần ảnh (từ đầu trang tới trước dòng bảng Câu N)
+    if (hasStation) {
+      const yBottom = firstTableY ? Math.max(220, firstTableY - 12) : viewport.height * 0.72;
+      try {
+        pageImages[i] = await renderPdfPageRegionToDataUrl(page, 24, yBottom, 1.45);
+      } catch (e) {
+        console.warn("Không chụp được ảnh trang PDF", i, e);
+      }
+    }
+
     fullText += `\n--- PAGE ${i} (w=${Math.round(viewport.width)},h=${Math.round(viewport.height)}) ---\n` + pageLines.join("\n") + "\n";
   }
 
-  return parsePlainTextExam(fullText);
+  return parsePlainTextExam(fullText, pageImages);
 }
 
 function parsePdfExplanationsAndAnswers(rawText) {
@@ -861,7 +903,7 @@ function parsePdfExplanationsAndAnswers(rawText) {
   return { explanations, tfAnswers, mcqAnswers, saAnswers };
 }
 
-function parsePlainTextExam(rawText) {
+function parsePlainTextExam(rawText, pageImages = {}) {
   const cleanText = rawText
     .replace(/Đề Thi Thực Hành[^\n]*\n?/gi, "\n")
     .replace(/Page \d+ of \d+\n?/gi, "\n");
@@ -873,13 +915,18 @@ function parsePlainTextExam(rawText) {
   const questions = [];
   const questionMap = new Map();
   let currentStationKey = "";
+  let currentPage = 1;
   let currentQ = null;
   let stopQuestions = false;
   let inTable4Col = false;
 
   for (let i = 0; i < lines.length; i++) {
     const text = lines[i];
-    if (/^---\s*PAGE/i.test(text)) continue;
+    const pMatch = text.match(/^---\s*PAGE\s+(\d+)/i);
+    if (pMatch) {
+      currentPage = parseInt(pMatch[1], 10);
+      continue;
+    }
 
     if (/^(?:BẢNG\s+ĐÁP\s+ÁN|GIẢI\s+THÍCH\s+CHI\s+TIẾT|ĐÁP\s+ÁN\s+VÀ\s+GIẢI\s+THÍCH)/i.test(text)) {
       stopQuestions = true;
@@ -916,7 +963,7 @@ function parsePlainTextExam(rawText) {
         question: stmt,
         options: [], tfItems: [], shortAnswer: "",
         part: currentStationKey,
-        images: [],
+        images: pageImages[currentPage] ? [pageImages[currentPage]] : [],
         answer: null,
         explanation: ""
       };
@@ -936,7 +983,7 @@ function parsePlainTextExam(rawText) {
         question: stmt,
         options: [], tfItems: [], shortAnswer: "",
         part: currentStationKey,
-        images: [],
+        images: pageImages[currentPage] ? [pageImages[currentPage]] : [],
         answer: inTable4Col ? null : -1,
         explanation: ""
       };
@@ -962,8 +1009,9 @@ function parsePlainTextExam(rawText) {
     }
   }
 
-  let mcqCount = 0, tfCount = 0, saCount = 0, expCount = 0;
+  let mcqCount = 0, tfCount = 0, saCount = 0, expCount = 0, imgCount = 0;
   for (const q of questions) {
+    if (q.images && q.images.length) imgCount++;
     const exp = explanations[q.id] || fallbackExp.explanations[q.id] || "";
     if (exp) { q.explanation = exp; expCount++; }
 
@@ -985,7 +1033,7 @@ function parsePlainTextExam(rawText) {
     }
   }
 
-  return { questions, mcqCount, tfCount, saCount, expCount, imgCount: 0 };
+  return { questions, mcqCount, tfCount, saCount, expCount, imgCount };
 }
 
 $("docxFile").addEventListener("change", async (e) => {
