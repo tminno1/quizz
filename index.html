@@ -728,91 +728,238 @@ async function parseDocx(file) {
 
 
 /* ============================================================
-   PARSER CHO FILE PDF (SỬ DỤNG PDF.JS)
+   PARSER CHO FILE PDF (SỬ DỤNG PDF.JS) — BẢNG 4 CỘT Đ/S & GIẢI THÍCH CUỐI
 ============================================================ */
 async function parsePdf(file) {
   if (!window.pdfjsLib) throw new Error("Thư viện PDF.js chưa tải được (kiểm tra kết nối mạng).");
   const buf = await file.arrayBuffer();
   const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
   let fullText = "";
+
   for (let i = 1; i <= pdf.numPages; i++) {
     const page = await pdf.getPage(i);
     const content = await page.getTextContent();
-    // Ghép text theo dòng dựa trên tọa độ Y
-    let lines = [], currentY = null, lineStr = "";
+    // Nhóm item theo tọa độ Y (cho phép lệch nhẹ trong cùng hàng bảng), sắp xếp trái -> phải
+    const buckets = [];
     for (const item of content.items) {
-      const y = Math.round(item.transform[5]);
-      if (currentY !== null && Math.abs(y - currentY) > 5) {
-        if (lineStr.trim()) lines.push(lineStr.trim());
-        lineStr = item.str;
-      } else {
-        lineStr += (lineStr && !lineStr.endsWith(" ") && !item.str.startsWith(" ") ? " " : "") + item.str;
+      const str = (item.str || "").trim();
+      if (!str) continue;
+      const x = item.transform[4];
+      const y = item.transform[5];
+      let bucket = buckets.find(b => Math.abs(b.y - y) <= 4.5);
+      if (!bucket) {
+        bucket = { y, items: [] };
+        buckets.push(bucket);
       }
-      currentY = y;
+      bucket.items.push({ x, str });
     }
-    if (lineStr.trim()) lines.push(lineStr.trim());
-    fullText += lines.join("\n") + "\n";
+    buckets.sort((a, b) => b.y - a.y);
+
+    const pageLines = buckets.map(b => {
+      b.items.sort((a, c) => a.x - c.x);
+      // Tách cột bằng khoảng cách X lớn để nhận diện bảng 4 cột / 3 cột
+      let line = "";
+      let prevEnd = null;
+      for (const it of b.items) {
+        if (prevEnd !== null && it.x - prevEnd > 22) {
+          line += " | ";
+        } else if (line && !line.endsWith(" ")) {
+          line += " ";
+        }
+        line += it.str;
+        prevEnd = it.x + it.str.length * 4.2;
+      }
+      return line.trim();
+    }).filter(Boolean);
+
+    fullText += pageLines.join("\n") + "\n";
   }
+
   return parsePlainTextExam(fullText);
 }
 
-function parsePlainTextExam(rawText) {
-  const lines = rawText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-  const { explanations, tfInline, mcqInline } = parseExplanationsFromText(rawText);
-  const questions = [];
-  let currentStationKey = "";
-  let currentQ = null;
-  let stopParsing = false;
-  const saAns = {};
+function parsePdfExplanationsAndAnswers(rawText) {
+  const explanations = {};
+  const tfAnswers = {};
+  const mcqAnswers = {};
+  const saAnswers = {};
 
-  // Quét trước đáp án dạng "1. A" hoặc "C1: B" hoặc bảng đáp án cuối file
-  for (const line of lines) {
-    const mGrid = line.match(/^(?:C|Câu)?\s*(\d+)\s*[:.\-)]\s*([A-F]|Đ|S|Đúng|Sai)$/i);
-    if (mGrid) {
-      const qid = parseInt(mGrid[1], 10);
-      const val = mGrid[2].trim();
-      if (/^[A-F]$/i.test(val)) mcqInline[qid] = val.toUpperCase().charCodeAt(0) - 65;
-      else tfInline[qid] = /^(?:Đ|Đúng)$/i.test(val);
+  const lines = rawText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+
+  // 1) Bảng tổng hợp lưới C1..C40 với hàng Đ/S ngay dưới
+  for (let i = 0; i < lines.length - 1; i++) {
+    const topCols = lines[i].split(/\s*\|\s*/).map(s => s.trim()).filter(Boolean);
+    const botCols = lines[i + 1].split(/\s*\|\s*/).map(s => s.trim()).filter(Boolean);
+    const cMatches = [...lines[i].matchAll(/\bC(\d+)\b/gi)];
+    if (cMatches.length >= 2) {
+      const dsMatches = [...lines[i + 1].matchAll(/(?:^|\s|\|)([ĐDS])(?=$|\s|\|)/g)];
+      if (dsMatches.length >= 2) {
+        const pairCount = Math.min(cMatches.length, dsMatches.length);
+        for (let k = 0; k < pairCount; k++) {
+          const qid = parseInt(cMatches[k][1], 10);
+          const val = dsMatches[k][1].toUpperCase();
+          tfAnswers[qid] = (val === "Đ");
+        }
+      }
+    }
+    if (topCols.length >= 2 && topCols.length === botCols.length) {
+      for (let c = 0; c < topCols.length; c++) {
+        const mC = topCols[c].match(/^(?:C|Câu)?\s*(\d+)$/i);
+        if (!mC) continue;
+        const qid = parseInt(mC[1], 10);
+        const v = botCols[c];
+        if (/^[A-F]$/i.test(v)) mcqAnswers[qid] = v.toUpperCase().charCodeAt(0) - 65;
+        else if (/^(?:Đ|S|Đúng|Sai)$/i.test(v)) tfAnswers[qid] = /^(?:Đ|Đúng)$/i.test(v);
+      }
     }
   }
 
-  for (const text of lines) {
-    if (/^(?:BẢNG\s+ĐÁP\s+ÁN|GIẢI\s+THÍCH\s+CHI\s+TIẾT|ĐÁP\s+ÁN\s+VÀ\s+GIẢI\s+THÍCH)/i.test(text) && text.length < 120) {
-      stopParsing = true;
+  // 2) Bảng giải thích cuối PDF: "Câu 1 | Đúng | Giải thích..." hoặc đa dòng
+  let currentExpQ = null;
+  let inExpSection = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/GIẢI\s+THÍCH\s+CHI\s+TIẾT/i.test(line)) {
+      inExpSection = true;
       continue;
     }
-    if (stopParsing) {
-      // Thử bắt đáp án trả lời ngắn ở cuối file: "Câu 1: <đáp án>" hoặc "1. <đáp án>"
-      const mSA = text.match(/^(?:Câu\s+)?(\d+)\s*[:.\-)]\s*(.+)$/i);
-      if (mSA && !explanations[parseInt(mSA[1], 10)]) {
-        saAns[parseInt(mSA[1], 10)] = mSA[2].trim();
+    if (/^Đề Thi Thực Hành|^Page \d+ of \d+/i.test(line)) continue;
+
+    // Dạng bảng 3 cột có dấu |
+    const pipeParts = line.split(/\s*\|\s*/).map(s => s.trim()).filter(Boolean);
+    if (pipeParts.length >= 2) {
+      const mQ = pipeParts[0].match(/^Câu\s+(\d+)$/i);
+      if (mQ) {
+        const qid = parseInt(mQ[1], 10);
+        const ansRaw = (pipeParts[1] || "").toLowerCase();
+        const expText = pipeParts.slice(2).join(" ").trim();
+        if (ansRaw === "đúng" || ansRaw === "đ") tfAnswers[qid] = true;
+        else if (ansRaw === "sai" || ansRaw === "s") tfAnswers[qid] = false;
+        else if (/^[a-f]$/i.test(ansRaw)) mcqAnswers[qid] = ansRaw.toUpperCase().charCodeAt(0) - 65;
+        else if (ansRaw && !ansRaw.includes("đáp án")) saAnswers[qid] = pipeParts[1];
+        if (expText) explanations[qid] = expText;
+        currentExpQ = qid;
+        continue;
       }
+    }
+
+    // Dạng giải thích có ngoặc: "Câu 1 (Đúng): ..."
+    const mParen = line.match(/^Câu\s+(\d+)\s*\(\s*([^)]+?)\s*\)\s*[:.\-–—]?\s*(.*)$/i);
+    if (mParen) {
+      const qid = parseInt(mParen[1], 10);
+      const tag = mParen[2].trim();
+      if (/^(?:Đ|Đúng|T|True)$/i.test(tag)) tfAnswers[qid] = true;
+      else if (/^(?:S|Sai|F|False)$/i.test(tag)) tfAnswers[qid] = false;
+      else if (/^[A-F]$/i.test(tag)) mcqAnswers[qid] = tag.toUpperCase().charCodeAt(0) - 65;
+      if (mParen[3]) explanations[qid] = mParen[3].trim();
+      currentExpQ = qid;
       continue;
     }
-    if (/^Trạm\s+(\d+)\s*[:.]?/i.test(text)) {
-      currentStationKey = text;
+
+    // Nối tiếp giải thích nhiều dòng ở phần cuối PDF
+    if (inExpSection && currentExpQ !== null && !/^Câu\s+\d+/i.test(line) && !/^Câu$|^Đáp án$|^Giải thích$/i.test(line)) {
+      explanations[currentExpQ] = ((explanations[currentExpQ] || "") + " " + line).trim();
+    }
+  }
+
+  return { explanations, tfAnswers, mcqAnswers, saAnswers };
+}
+
+function parsePlainTextExam(rawText) {
+  const cleanText = rawText
+    .replace(/Đề Thi Thực Hành[^\n]*\n?/gi, "\n")
+    .replace(/Page \d+ of \d+\n?/gi, "\n");
+
+  const lines = cleanText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  const { explanations, tfAnswers, mcqAnswers, saAnswers } = parsePdfExplanationsAndAnswers(cleanText);
+  const fallbackExp = parseExplanationsFromText(cleanText);
+
+  const questions = [];
+  const questionMap = new Map();
+  let currentStationKey = "";
+  let currentQ = null;
+  let stopQuestions = false;
+  let inTable4Col = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const text = lines[i];
+
+    if (/^(?:BẢNG\s+ĐÁP\s+ÁN|GIẢI\s+THÍCH\s+CHI\s+TIẾT|ĐÁP\s+ÁN\s+VÀ\s+GIẢI\s+THÍCH)/i.test(text)) {
+      stopQuestions = true;
+      currentQ = null;
       continue;
     }
+
+    // Bắt tiêu đề Trạm (có thể kèm " | Câu | Nhận định | Đúng | Sai")
+    const stationMatch = text.match(/^(?:\|\s*)?(Trạm\s+\d+[^|]*)/i);
+    if (stationMatch && !stopQuestions) {
+      currentStationKey = stationMatch[1].replace(/\|\s*$/, "").trim();
+      inTable4Col = /Nhận định/i.test(text) || (lines[i + 1] && /Nhận định/i.test(lines[i + 1]));
+      continue;
+    }
+
+    if (/^(?:\|\s*)?Câu\s*\|\s*Nhận định/i.test(text)) {
+      inTable4Col = true;
+      continue;
+    }
+
+    if (stopQuestions) continue;
+
+    // Bắt câu hỏi dạng bảng 4 cột: "Câu 1 | Chi tiết số 1... | ☐ | ☐" hoặc "Câu 1" rồi dòng sau là nhận định
+    const pipeCols = text.split(/\s*\|\s*/).map(s => s.trim()).filter(s => s !== "");
+    const qPipeMatch = pipeCols[0]?.match(/^Câu\s+(\d+)$/i);
+    if (qPipeMatch) {
+      const qid = parseInt(qPipeMatch[1], 10);
+      let stmt = (pipeCols[1] || "").replace(/^[☐□✓✔]\s*/, "").trim();
+      if (!stmt && lines[i + 1] && !/^Câu\s+\d+/i.test(lines[i + 1]) && !/^(?:☐|□|\|)/.test(lines[i + 1])) {
+        stmt = lines[++i].replace(/^\|\s*/, "").replace(/\s*\|\s*[☐□].*$/, "").trim();
+      }
+      const qObj = {
+        id: qid,
+        qType: inTable4Col ? "tf_single" : "mcq",
+        question: stmt,
+        options: [], tfItems: [], shortAnswer: "",
+        part: currentStationKey,
+        images: [],
+        answer: inTable4Col ? null : -1,
+        explanation: ""
+      };
+      questions.push(qObj);
+      questionMap.set(qid, qObj);
+      currentQ = qObj;
+      continue;
+    }
+
+    // Bắt câu hỏi thường: "Câu 1: ..." hoặc "Câu 1. ..."
     const qm = text.match(/^Câu\s+(\d+)\s*[.:)]\s*([\s\S]+)/i);
     if (qm) {
-      currentQ = {
-        id: parseInt(qm[1], 10),
+      const qid = parseInt(qm[1], 10);
+      const qObj = {
+        id: qid,
         qType: "mcq",
         question: qm[2].trim(),
         options: [], tfItems: [], shortAnswer: "",
         part: currentStationKey,
         images: [],
-        answer: -1, explanation: ""
+        answer: -1,
+        explanation: ""
       };
-      questions.push(currentQ);
+      questions.push(qObj);
+      questionMap.set(qid, qObj);
+      currentQ = qObj;
       continue;
     }
+
+    // Dòng trả lời ngắn
     if (currentQ && /^(?:Trả\s+lời|Đáp\s+án)\s*[:：]/i.test(text)) {
       currentQ.qType = "sa";
       const after = text.replace(/^(?:Trả\s+lời|Đáp\s+án)\s*[:：]\s*/i, "").trim();
       if (after && !/^[.\s_…]+$/.test(after)) currentQ.shortAnswer = after;
       continue;
     }
+
+    // Đúng/Sai nhiều ý a) b) c) d)
     const tfm = text.match(/^([a-d])\)\s*([\s\S]+)/);
     if (tfm && currentQ) {
       currentQ.qType = "tf";
@@ -822,6 +969,8 @@ function parsePlainTextExam(rawText) {
       currentQ.tfItems.push({ label: tfm[1], text: itemText, answer: ans });
       continue;
     }
+
+    // Phương án trắc nghiệm A-F
     if (currentQ && /^[A-F]\s*[.:)]/.test(text)) {
       text.split(/\s+(?=[A-F]\s*[.:)])|\s*\|\s*/).forEach(part => {
         const om = part.trim().match(/^([A-F])\s*[.:)]\s*([\s\S]+)/i);
@@ -829,30 +978,40 @@ function parsePlainTextExam(rawText) {
       });
       continue;
     }
-    if (currentQ && !currentQ.options.length && !currentQ.tfItems.length && currentQ.qType === "mcq") {
-      currentQ.question += " " + text;
+
+    // Nối tiếp nhận định / câu hỏi bị ngắt dòng (bỏ qua ký hiệu checkbox ☐)
+    if (currentQ && !/^[|☐□✓✔\s]+$/.test(text) && !/^PHẦN\s+\d+/i.test(text)) {
+      if (currentQ.qType === "tf_single") {
+        currentQ.question = (currentQ.question + " " + text.replace(/^\|\s*|\s*\|.*$/g, "")).trim();
+      } else if (!currentQ.options.length && !currentQ.tfItems.length && currentQ.qType === "mcq") {
+        currentQ.question = (currentQ.question + " " + text).trim();
+      }
     }
   }
 
   let mcqCount = 0, tfCount = 0, saCount = 0, expCount = 0;
   for (const q of questions) {
-    if (q.options.length === 0 && q.tfItems.length === 0) {
-      if (tfInline[q.id] !== undefined) {
-        q.qType = "tf_single"; q.answer = tfInline[q.id]; tfCount++;
-      } else {
-        q.qType = "sa";
-        if (!q.shortAnswer && saAns[q.id]) q.shortAnswer = saAns[q.id];
-        if (q.shortAnswer) saCount++;
-      }
-    } else if (q.qType === "mcq") {
-      if (mcqInline[q.id] !== undefined) q.answer = mcqInline[q.id];
-      if (q.answer >= 0) mcqCount++;
+    const exp = explanations[q.id] || fallbackExp.explanations[q.id] || "";
+    if (exp) { q.explanation = exp; expCount++; }
+
+    if (q.qType === "tf_single" || (q.options.length === 0 && q.tfItems.length === 0 && tfAnswers[q.id] !== undefined)) {
+      q.qType = "tf_single";
+      if (tfAnswers[q.id] !== undefined) q.answer = tfAnswers[q.id];
+      else if (fallbackExp.tfInline[q.id] !== undefined) q.answer = fallbackExp.tfInline[q.id];
+      if (q.answer !== null) tfCount++;
     } else if (q.qType === "tf") {
       tfCount++;
+    } else if (q.options.length === 0) {
+      q.qType = "sa";
+      if (!q.shortAnswer && saAnswers[q.id]) q.shortAnswer = saAnswers[q.id];
+      if (q.shortAnswer) saCount++;
+    } else {
+      if (mcqAnswers[q.id] !== undefined) q.answer = mcqAnswers[q.id];
+      else if (fallbackExp.mcqInline[q.id] !== undefined) q.answer = fallbackExp.mcqInline[q.id];
+      if (q.answer >= 0) mcqCount++;
     }
-    if (!q.explanation && explanations[q.id]) q.explanation = explanations[q.id];
-    if (q.explanation) expCount++;
   }
+
   return { questions, mcqCount, tfCount, saCount, expCount, imgCount: 0 };
 }
 
