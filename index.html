@@ -595,10 +595,38 @@ function parseHtmlExam(html) {
   const doc = new DOMParser().parseFromString(html, "text/html");
   const body = doc.body;
   const stations = {};
+  const imageByTag = {}; // Ví dụ: "ảnh 1" -> [dataUrl]
   let currentStationKey = "";
   const questions = [];
   let currentQ = null;
   let stopParsing = false;
+
+  const extractImgTag = (str) => {
+    const m = String(str || "").match(/Ảnh\s*\d+/i);
+    return m ? m[0].toLowerCase().replace(/\s+/g, " ") : "";
+  };
+
+  const attachImgToStation = (src, tagHint = "") => {
+    if (!src) return;
+    if (!currentStationKey) {
+      currentStationKey = "Nhóm ảnh";
+      stations[currentStationKey] = { name: currentStationKey, images: [] };
+    }
+    const st = stations[currentStationKey];
+    if (!st.images.includes(src)) st.images.push(src);
+    // Ghi nhớ ảnh theo nhãn (Ảnh 1, Ảnh 2, Ảnh 6, Ảnh 8...) để tái sử dụng cho câu hỏi nhắc lại
+    const keyTag = extractImgTag(tagHint || currentStationKey);
+    if (keyTag) {
+      if (!imageByTag[keyTag]) imageByTag[keyTag] = [];
+      if (!imageByTag[keyTag].includes(src)) imageByTag[keyTag].push(src);
+    }
+    // Cập nhật ngược lại cho các câu hỏi thuộc đúng cụm này nếu câu đó đứng trước hoặc chưa kịp nhận ảnh
+    questions.forEach(q => {
+      if (q.part === currentStationKey && !q.images.includes(src)) {
+        q.images.push(src);
+      }
+    });
+  };
 
   for (const el of body.children) {
     const tag = el.tagName.toLowerCase();
@@ -618,39 +646,37 @@ function parseHtmlExam(html) {
     if (isSectionImgHeader) {
       currentStationKey = text;
       stations[currentStationKey] = { name: text, images: [] };
-      el.querySelectorAll("img").forEach(img => stations[currentStationKey].images.push(img.src));
+      el.querySelectorAll("img").forEach(img => attachImgToStation(img.src, currentStationKey));
       continue;
     }
 
-    // Ảnh đứng riêng ngoài bảng hoặc trong bảng ảnh của trạm
+    // Bảng (ảnh ghép ngang, bảng Đúng/Sai, hoặc bảng phương án A/B/C/D)
     if (tag === "table") {
       const imgsInTable = [...el.querySelectorAll("img")].map(i => i.src);
       const rows = [...el.querySelectorAll("tr")];
 
-      // Luôn gom mọi ảnh trong bảng vào trạm hiện tại (kể cả bảng ghép ngang hoặc lẫn chữ)
       if (imgsInTable.length > 0) {
-        if (!currentStationKey) {
-          currentStationKey = "Nhóm ảnh";
-          stations[currentStationKey] = { name: currentStationKey, images: [] };
-        }
-        imgsInTable.forEach(src => { if (!stations[currentStationKey].images.includes(src)) stations[currentStationKey].images.push(src); });
+        imgsInTable.forEach(src => attachImgToStation(src, currentStationKey));
         if (!/Câu\s+\d+/i.test(text) && !/^[A-F]\s*[.:)]/m.test(text)) continue;
       }
 
-      // Bảng Đúng/Sai: Header có "Nhận định" / "Đúng" / "Sai"
+      // Bảng Đúng/Sai
       const headerTxt = rows[0] ? rows[0].textContent.trim().toLowerCase() : "";
       if (headerTxt.includes("nhận định") && (headerTxt.includes("đúng") || headerTxt.includes("sai"))) {
         for (let r = 1; r < rows.length; r++) {
           const cols = [...rows[r].querySelectorAll("td, th")].map(c => c.textContent.trim());
           const qm = cols[0]?.match(/^Câu\s+(\d+)/i);
           if (qm && cols[1]) {
+            const qImages = currentStationKey && stations[currentStationKey] ? [...stations[currentStationKey].images] : [];
+            const refTag = extractImgTag(cols[1]);
+            if (!qImages.length && refTag && imageByTag[refTag]) qImages.push(...imageByTag[refTag]);
             const qObj = {
               id: parseInt(qm[1], 10),
-              qType: "tf_single", // 1 nhận định Đúng/Sai
+              qType: "tf_single",
               question: cols[1],
               options: [], tfItems: [], shortAnswer: "",
               part: currentStationKey,
-              images: currentStationKey ? [...stations[currentStationKey].images] : [],
+              images: qImages,
               answer: null, explanation: ""
             };
             questions.push(qObj);
@@ -660,7 +686,7 @@ function parseHtmlExam(html) {
         continue;
       }
 
-      // Bảng chứa các phương án A. B. C. D. của câu Trắc nghiệm chạy trạm
+      // Bảng phương án A. B. C. D.
       if (currentQ && /^[A-F]\s*[.:)]/.test(text.trim())) {
         el.querySelectorAll("td, th").forEach(cell => {
           const ct = cell.textContent.trim();
@@ -675,25 +701,25 @@ function parseHtmlExam(html) {
       continue;
     }
 
-    // Ảnh nằm trong <p> dưới dòng Trạm / Nhóm ảnh
+    // Ảnh nằm trong <p> / <div>
     const imgs = [...el.querySelectorAll("img")].map(i => i.src);
     if (imgs.length && !/^Câu\s+\d+/i.test(text)) {
-      if (!currentStationKey) {
-        currentStationKey = "Nhóm ảnh";
-        stations[currentStationKey] = { name: currentStationKey, images: [] };
-      }
-      imgs.forEach(src => { if (!stations[currentStationKey].images.includes(src)) stations[currentStationKey].images.push(src); });
+      imgs.forEach(src => attachImgToStation(src, currentStationKey));
       if (!text) continue;
     }
 
     // Câu hỏi dạng đoạn văn: "Câu 1: ..."
     const qm = text.match(/^Câu\s+(\d+)\s*[.:)]\s*([\s\S]+)/i);
     if (qm) {
-      const qImages = currentStationKey ? [...stations[currentStationKey].images] : [];
+      const qImages = currentStationKey && stations[currentStationKey] ? [...stations[currentStationKey].images] : [];
       imgs.forEach(s => { if (!qImages.includes(s)) qImages.push(s); });
+      const refTag = extractImgTag(qm[2]);
+      if (refTag && imageByTag[refTag]) {
+        imageByTag[refTag].forEach(s => { if (!qImages.includes(s)) qImages.push(s); });
+      }
       currentQ = {
         id: parseInt(qm[1], 10),
-        qType: "mcq", // sẽ tự đổi thành 'sa' nếu gặp "Trả lời: ..." hoặc không có options
+        qType: "mcq",
         question: qm[2].trim(),
         options: [], tfItems: [], shortAnswer: "",
         part: currentStationKey,
@@ -704,7 +730,7 @@ function parseHtmlExam(html) {
       continue;
     }
 
-    // Dòng chấm trả lời ngắn: "Trả lời: ........"
+    // Dòng chấm trả lời ngắn
     if (currentQ && /^(?:Trả\s+lời|Đáp\s+án)\s*[:：]/i.test(text)) {
       currentQ.qType = "sa";
       const after = text.replace(/^(?:Trả\s+lời|Đáp\s+án)\s*[:：]\s*/i, "").trim();
@@ -712,7 +738,7 @@ function parseHtmlExam(html) {
       continue;
     }
 
-    // Dạng Đúng/Sai nhiều ý a) b) c) d)
+    // Đúng/Sai nhiều ý a) b) c) d)
     const tfm = text.match(/^([a-d])\)\s*([\s\S]+)/);
     if (tfm && currentQ) {
       currentQ.qType = "tf";
@@ -723,7 +749,7 @@ function parseHtmlExam(html) {
       continue;
     }
 
-    // Dạng phương án A. ... | B. ... nằm ngoài bảng
+    // Phương án A. ... | B. ... nằm ngoài bảng
     if (currentQ && /^[A-F]\s*[.:)]/.test(text)) {
       text.split(/\s*\|\s*/).forEach(part => {
         const om = part.trim().match(/^([A-F])\s*[.:)]\s*([\s\S]+)/i);
@@ -732,6 +758,17 @@ function parseHtmlExam(html) {
       continue;
     }
   }
+
+  // Bước chốt: câu nào vẫn chưa có ảnh nhưng nội dung có nhắc "Ảnh X" thì tự động lấy lại ảnh đó
+  questions.forEach(q => {
+    if (!q.images || !q.images.length) {
+      const refTag = extractImgTag(q.question + " " + q.part);
+      if (refTag && imageByTag[refTag]) {
+        q.images = [...imageByTag[refTag]];
+      }
+    }
+  });
+
   return questions;
 }
 
@@ -1415,7 +1452,10 @@ function renderQuiz() {
 
   const images = q.images || [];
   $("quizBody").classList.toggle("no-image", !images.length);
-  $("quizImagePanel").innerHTML = images.map(src => `<img src="${src}" onclick="openLightbox('${src}')">`).join("");
+  const clusterTitle = q.part ? `<div style="width:100%;font-size:.86em;font-weight:700;color:var(--primary);padding-bottom:6px;border-bottom:1px solid var(--border);margin-bottom:4px;">🖼️ ${esc(q.part)}</div>` : "";
+  $("quizImagePanel").innerHTML = images.length
+    ? clusterTitle + images.map(src => `<img src="${src}" onclick="openLightbox('${src}')">`).join("")
+    : "";
   $("quizExamName").textContent = "📘 " + t.examName;
   $("quizModeTag").textContent = isP ? `📖 Luyện tập (Ngắn ≥${Math.round(th*100)}%)` : `⏱️ Kiểm tra`;
   $("quizModeTag").className = "mode-tag " + t.mode;
