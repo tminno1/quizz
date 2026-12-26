@@ -442,7 +442,7 @@ function saveStudent(name) { try { localStorage.setItem(LS_STUDENT, JSON.stringi
 
 async function resizeDataUrl(dataUrl, maxWidth = 1000, quality = 0.8) {
   const m = dataUrl.match(/^data:([^;]+);/);
-  if (m && !DISPLAYABLE_TYPES.includes(m[1].toLowerCase())) return null;
+  if (m && !DISPLAYABLE_TYPES.includes(m[1].toLowerCase())) return dataUrl;
   return new Promise(resolve => {
     const img = new Image();
     img.onload = () => {
@@ -610,8 +610,12 @@ function parseHtmlExam(html) {
     }
     if (stopParsing) continue;
 
-    // Trạm mới
-    if (tag !== "table" && /^Trạm\s+(\d+)\s*[:.]?/i.test(text)) {
+    // Trạm / Nhóm ảnh mới (hỗ trợ cả "Trạm 1: ..." và "1. Xương chậu (Ảnh 1 ...)")
+    const isSectionImgHeader = tag !== "table" && (
+      /^Trạm\s+\d+\s*[:.]?/i.test(text) ||
+      (/^\d+\.\s+/.test(text) && !/^Câu\s+\d+/i.test(text) && text.length < 140)
+    );
+    if (isSectionImgHeader) {
       currentStationKey = text;
       stations[currentStationKey] = { name: text, images: [] };
       el.querySelectorAll("img").forEach(img => stations[currentStationKey].images.push(img.src));
@@ -623,12 +627,14 @@ function parseHtmlExam(html) {
       const imgsInTable = [...el.querySelectorAll("img")].map(i => i.src);
       const rows = [...el.querySelectorAll("tr")];
 
-      // Bảng chỉ chứa ảnh của Trạm
-      if (imgsInTable.length > 0 && !/Câu\s+\d+/i.test(text) && !/^[A-F]\s*[.:)]/m.test(text)) {
-        if (currentStationKey && stations[currentStationKey]) {
-          imgsInTable.forEach(src => { if (!stations[currentStationKey].images.includes(src)) stations[currentStationKey].images.push(src); });
+      // Luôn gom mọi ảnh trong bảng vào trạm hiện tại (kể cả bảng ghép ngang hoặc lẫn chữ)
+      if (imgsInTable.length > 0) {
+        if (!currentStationKey) {
+          currentStationKey = "Nhóm ảnh";
+          stations[currentStationKey] = { name: currentStationKey, images: [] };
         }
-        continue;
+        imgsInTable.forEach(src => { if (!stations[currentStationKey].images.includes(src)) stations[currentStationKey].images.push(src); });
+        if (!/Câu\s+\d+/i.test(text) && !/^[A-F]\s*[.:)]/m.test(text)) continue;
       }
 
       // Bảng Đúng/Sai: Header có "Nhận định" / "Đúng" / "Sai"
@@ -669,12 +675,14 @@ function parseHtmlExam(html) {
       continue;
     }
 
-    // Ảnh nằm trong <p> dưới dòng Trạm
+    // Ảnh nằm trong <p> dưới dòng Trạm / Nhóm ảnh
     const imgs = [...el.querySelectorAll("img")].map(i => i.src);
     if (imgs.length && !/^Câu\s+\d+/i.test(text)) {
-      if (currentStationKey && stations[currentStationKey]) {
-        imgs.forEach(src => { if (!stations[currentStationKey].images.includes(src)) stations[currentStationKey].images.push(src); });
+      if (!currentStationKey) {
+        currentStationKey = "Nhóm ảnh";
+        stations[currentStationKey] = { name: currentStationKey, images: [] };
       }
+      imgs.forEach(src => { if (!stations[currentStationKey].images.includes(src)) stations[currentStationKey].images.push(src); });
       if (!text) continue;
     }
 
